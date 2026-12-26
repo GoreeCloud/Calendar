@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Reads one question on each line and answers it on one line. Used to compare the engine with other calendars.
+//
+//     start;from;to;rule    such as    20260101T090000 20260101 20270101 FREQ=WEEKLY;COUNT=3
+use recurrence
+
+fn answer(line: Text) -> Text! {
+    let parts = line.split(" ")
+    if parts.len != 4 { fail "expected START FROM TO RULE" }
+    let start = try recurrence.parse_moment(parts[0])
+    let from = try recurrence.parse_moment(parts[1])
+    let to = try recurrence.parse_moment(parts[2])
+    var out: List[Text] = []
+    for at in try recurrence.expand(try recurrence.parse_rule(parts[3]), start, from.at, to.at, 10000) {
+        out.push(try (recurrence.Moment { at: at, clock: start.clock }).text())
+    }
+    return out.join(" ")
+}
+
+fn main() -> ! uses io {
+    for line in (try read_input()).split("\n") {
+        if line.trim() != "" { print(answer(line.trim()) catch why { "error: {why}" }) }
+    }
+}

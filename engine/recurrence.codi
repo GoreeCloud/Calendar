@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Repeating events, as RFC 5545 describes them.
+//
+// Everything here happens on the wall clock of the event. A `Moment` counts seconds since 1970-01-01T00:00:00 on
+// that clock and says which kind of clock it is. Nothing is converted between clocks: that needs a time zone.
+use calendar
+
+pub enum Clock { Day, Floating, Utc }
+pub struct Moment { pub at: Int, pub clock: Clock }
+
+const DAY = 86400
+// 0001-01-01 and 9999-12-31, counted in days from 1970-01-01.
+const FIRST_DAY = -719162
+const LAST_DAY = 2932896
+// What one question may cost. A rule comes from outside, so it may never keep the program busy without an end.
+const MOST_RESULTS = 10000
+const MOST_WORK = 1000000
+const MOST_TEXT = 4096
+
+fn down(a: Int, b: Int) -> Int = if a % b < 0 { a / b - 1 } else { a / b }
+fn rest(a: Int, b: Int) -> Int = a - down(a, b) * b
+fn smaller(a: Int, b: Int) -> Int = if a < b { a } else { b }
+fn larger(a: Int, b: Int) -> Int = if a > b { a } else { b }
+
+// Reads `20261226`, `20261226T093000` or `20261226T093000Z`.
+pub fn parse_moment(t: Text) -> Moment! {
+    if t.len == 8 { return Moment { at: (try calendar.parse_date(t)).day_number() * DAY, clock: Clock.Day } }
+    let utc = t.len == 16 and t.slice(15, 16) == "Z"
+    if (t.len != 15 and not utc) or t.slice(8, 9) != "T" { fail "expected a date, or a date with a time" }
+    let day = (try calendar.parse_date(t.slice(0, 8))).day_number()
+    let hour = try number(t.slice(9, 11), 0, 23)
+    let minute = try number(t.slice(11, 13), 0, 59)
+    // Second 60 is a leap second. RFC 5545 lets a program without leap seconds read it as 59.
+    let second = smaller(try number(t.slice(13, 15), 0, 60), 59)
+    return Moment { at: day * DAY + hour * 3600 + minute * 60 + second, clock: if utc { Clock.Utc } else { Clock.Floating } }
+}
+// Writes what `parse_moment` reads.
+pub fn Moment.text(m: Moment) -> Text! {
+    let date = try calendar.of_day_number(down(m.at, DAY))
+    let day = padded(calendar.date_key(date), 8)
+    let left = rest(m.at, DAY)
+    let time = "T{padded(left / 3600, 2)}{padded(left % 3600 / 60, 2)}{padded(left % 60, 2)}"
+    return match m.clock { Day => day, Floating => day + time, Utc => day + time + "Z" }
+}
+fn padded(n: Int, width: Int) -> Text {
+    let t = "{n}"
+    return if t.len < width { "00000000".slice(0, width - t.len) + t } else { t }
+}
+
+pub enum Every { Year, Month, Week, Day, Hour, Minute, Second }
+// A day of the week, 0 for Monday. `nth` is 0 for all of them, 2 for the second, -1 for the last.
+struct Weekday { day: Int, nth: Int }
+// Only `parse_rule` makes one, so a rule that exists has been checked.
+pub struct Rule {
+    every: Every, interval: Int, count: Int, until: Moment?,
+    seconds: List[Int], minutes: List[Int], hours: List[Int],
+    days: List[Weekday], month_days: List[Int], year_days: List[Int], weeks: List[Int], months: List[Int],
+    positions: List[Int], week_start: Int
+}
+
+// Reads the value of an RRULE. Anything that is unknown, repeated or not allowed is an error, never a guess.
+pub fn parse_rule(source: Text) -> Rule! {
+    if source.len > MOST_TEXT { fail "this rule is too long" }
+    var every: Every? = Option.None
+    var r = Rule {
+        every: Every.Day, interval: 1, count: 0, until: Option.None,
+        seconds: [], minutes: [], hours: [], days: [], month_days: [], year_days: [], weeks: [], months: [],
+        positions: [], week_start: 0
+    }
+    var seen: Set[Text] = Set.new()
+    for part in (try capitals(source)).split(";") {
+        let cut = part.find("=")
+        if cut < 1 { fail "a rule is made of NAME=VALUE parts" }
+        let name = part.slice(0, cut)
+        let value = part.slice(cut + 1, part.len)
+        if not seen.add(name) { fail "{name} is there twice" }
+        match name {
+            "FREQ" => every = Option.Some(try frequency(value)),
+            "INTERVAL" => r.interval = try number(value, 1, 999999999),
+            "COUNT" => r.count = try number(value, 1, 999999999),
+            "UNTIL" => r.until = Option.Some(try parse_moment(value)),
+            // Second 60 is read as 59, as in a time.
+            "BYSECOND" => r.seconds = in_order((try numbers(value, 0, 60)).map(fn(s) = smaller(s, 59))),
+            "BYMINUTE" => r.minutes = in_order(try numbers(value, 0, 59)),
+            "BYHOUR" => r.hours = in_order(try numbers(value, 0, 23)),
+            "BYDAY" => r.days = try weekdays(value),
+            "BYMONTHDAY" => r.month_days = try from_both_ends(value, 31),
+            "BYYEARDAY" => r.year_days = try from_both_ends(value, 366),
+            "BYWEEKNO" => r.weeks = try from_both_ends(value, 53),
+            "BYMONTH" => r.months = in_order(try numbers(value, 1, 12)),
+            "BYSETPOS" => r.positions = try from_both_ends(value, 366),
+            "WKST" => r.week_start = try weekday(value),
+            _ => fail "{name} is not a part this version knows"
+        }
+    }
+    r.every = try every.or_fail("a rule needs FREQ")
+    if r.count > 0 and r.until.is_some() { fail "COUNT and UNTIL do not go together" }
+    let by_year = r.every == Every.Year
+    if r.days.any(fn(d) = d.nth != 0) {
+        if not by_year and r.every != Every.Month { fail "BYDAY can only count days in a month or a year" }
+        if r.weeks.len > 0 { fail "BYDAY can not count days together with BYWEEKNO" }
+    }
+    if r.weeks.len > 0 and not by_year { fail "BYWEEKNO needs FREQ=YEARLY" }
+    if r.month_days.len > 0 and r.every == Every.Week { fail "BYMONTHDAY does not go with FREQ=WEEKLY" }
+    if r.year_days.len > 0 and (r.every == Every.Month or r.every == Every.Week or r.every == Every.Day) { fail "BYYEARDAY does not go with this FREQ" }
+    let other = r.seconds.len + r.minutes.len + r.hours.len + r.days.len + r.month_days.len + r.year_days.len + r.weeks.len + r.months.len
+    if r.positions.len > 0 and other == 0 { fail "BYSETPOS needs another BY part" }
+    return r
+}
+// When the rule ends, if it says so.
+pub fn Rule.until(r: Rule) -> Moment? = r.until
+// The same rule with its end on another clock. RFC 5545 writes the end in UTC when the event has a time zone, so
+// whoever knows the zone turns it into the event's own clock first.
+pub fn Rule.ending(r: Rule, end: Moment) -> Rule! {
+    if not r.until.is_some() { fail "this rule has no UNTIL" }
+    var copy = r
+    copy.until = Option.Some(end)
+    return copy
+}
+
+fn capitals(t: Text) -> Text! {
+    var bytes: List[Int] = []
+    for i in 0..t.len {
+        let b = t.byte(i)
+        bytes.push(if b >= 97 and b <= 122 { b - 32 } else { b })
+    }
+    return Text.from_bytes(bytes)
+}
+fn frequency(t: Text) -> Every! {
+    match t {
+        "YEARLY" => return Every.Year,
+        "MONTHLY" => return Every.Month,
+        "WEEKLY" => return Every.Week,
+        "DAILY" => return Every.Day,
+        "HOURLY" => return Every.Hour,
+        "MINUTELY" => return Every.Minute,
+        "SECONDLY" => return Every.Second,
+        _ => fail "FREQ has a value this version does not know"
+    }
+}
+fn weekday(t: Text) -> Int! {
+    let at = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"].index_of(t)
+    return try at.or_fail("expected a day such as MO")
+}
+fn weekdays(t: Text) -> List[Weekday]! {
+    var out: List[Weekday] = []
+    for part in t.split(",") {
+        if part.len < 2 { fail "expected a day such as MO or -1FR" }
+        let count = part.slice(0, part.len - 2)
+        let one = Weekday { day: try weekday(part.slice(part.len - 2, part.len)), nth: if count == "" { 0 } else { try signed(count, 53) } }
+        if not out.contains(one) { out.push(one) }
+    }
+    return out
+}
+fn number(t: Text, least: Int, most: Int) -> Int! {
+    if t.len < 1 or t.len > 9 { fail "expected a number" }
+    let n = try calendar.digits(t)
+    if n < least or n > most { fail "{n} is not from {least} to {most}" }
+    return n
+}
+// 1 to `most`, or -1 to -`most` when counted from the end.
+fn signed(t: Text, most: Int) -> Int! {
+    let back = t.starts_with("-")
+    let n = try number(if back or t.starts_with("+") { t.slice(1, t.len) } else { t }, 1, most)
+    return if back { -n } else { n }
+}
+fn numbers(t: Text, least: Int, most: Int) -> List[Int]! {
+    var out: List[Int] = []
+    for part in t.split(",") { out.push(try number(part, least, most)) }
+    return out
+}
+fn from_both_ends(t: Text, most: Int) -> List[Int]! {
+    var out: List[Int] = []
+    for part in t.split(",") { out.push(try signed(part, most)) }
+    return in_order(out)
+}
+// Sorted, and each value once.
+fn in_order(l: List[Int]) -> List[Int] {
+    var out: List[Int] = []
+    for n in l.sorted() { if out.len == 0 or out[out.len - 1] != n { out.push(n) } }
+    return out
+}
+
+// Every start from `from` up to, but not including, `to`, in order.
+//
+// The event's own start always is the first one, also when the rule alone would not give it, and COUNT counts it.
+// More than `most` starts, or a rule that takes too much work, is an error: half an answer would look like a whole one.
+pub fn expand(rule: Rule, start: Moment, from: Int, to: Int, most: Int) -> List[Int]! {
+    if from >= to { fail "the time to look at is empty" }
+    if most < 1 or most > MOST_RESULTS { fail "ask for 1 to {MOST_RESULTS} starts" }
+    let first = down(start.at, DAY)
+    if first < FIRST_DAY or first > LAST_DAY { fail "the start is outside the years 1 to 9999" }
+    let r = try completed(rule, start)
+    var out: List[Int] = []
+    if start.at >= from and start.at < to { out.push(start.at) }
+    var end = smaller(to, (LAST_DAY + 1) * DAY)
+    match r.until { Some(u) => { end = smaller(end, u.at + 1) }, None => {} }
+    let begin = larger(from, start.at + 1)
+    if begin >= end { return out }
+    // Without COUNT nothing before `begin` matters, so the work starts there.
+    var turn = if r.count > 0 { 0 } else { turn_at(r, start.at, begin) }
+    var counted = 1
+    var work = 0
+    while r.count == 0 or counted < r.count {
+        let round = one_turn(r, start.at, turn)
+        if round.begin >= end { return out }
+        work += round.work
+        if work > MOST_WORK { fail "this rule takes too much work" }
+        for at in round.found {
+            if at > start.at {
+                if at >= end or (r.count > 0 and counted >= r.count) { return out }
+                counted += 1
+                if at >= from {
+                    if out.len >= most { fail "there are more than {most} starts" }
+                    out.push(at)
+                }
+            }
+        }
+        turn = round.next
+    }
+    return out
+}
+
+// All starts of an event: its own, those of its rule and the extra ones (RDATE), without the exceptions (EXDATE).
+pub fn occurrences(rule: Rule?, start: Moment, extra: List[Moment], except: List[Moment], from: Int, to: Int, most: Int) -> List[Int]! {
+    if extra.len > MOST_RESULTS or except.len > MOST_RESULTS { fail "too many extra dates or exceptions" }
+    var all: List[Int] = []
+    match rule {
+        Some(r) => { all = try expand(r, start, from, to, most) },
+        None => {
+            if from >= to { fail "the time to look at is empty" }
+            if most < 1 or most > MOST_RESULTS { fail "ask for 1 to {MOST_RESULTS} starts" }
+            if start.at >= from and start.at < to { all.push(start.at) }
+        }
+    }
+    for m in extra {
+        if m.clock != start.clock { fail "an extra date is on another clock than the start" }
+        if m.at >= from and m.at < to { all.push(m.at) }
+    }
+    var gone: Set[Int] = Set.new()
+    for m in except {
+        if m.clock != start.clock { fail "an exception is on another clock than the start" }
+        gone.add(m.at)
+    }
+    let left = in_order(all).filter(fn(at) = not gone.has(at))
+    if left.len > most { fail "there are more than {most} starts" }
+    return left
+}
+
+// Fills in from the start what the rule leaves open.
+fn completed(rule: Rule, start: Moment) -> Rule! {
+    var r = rule
+    let by_time = r.every == Every.Hour or r.every == Every.Minute or r.every == Every.Second
+    match r.until { Some(u) => { if u.clock != start.clock { fail "UNTIL is on another clock than the start" } }, None => {} }
+    if start.clock == Clock.Day {
+        if by_time { fail "a whole-day event can not repeat within a day" }
+        // RFC 5545 says to ignore these for a whole day.
+        r.seconds = []
+        r.minutes = []
+        r.hours = []
+    }
+    let left = rest(start.at, DAY)
+    if r.seconds.len == 0 and r.every != Every.Second { r.seconds = [left % 60] }
+    if r.minutes.len == 0 and r.every != Every.Second and r.every != Every.Minute { r.minutes = [left % 3600 / 60] }
+    if r.hours.len == 0 and not by_time { r.hours = [left / 3600] }
+    if r.days.len + r.month_days.len + r.year_days.len == 0 {
+        let day = down(start.at, DAY)
+        if r.every == Every.Week or r.weeks.len > 0 {
+            r.days = [Weekday { day: calendar.weekday_of(day), nth: 0 }]
+        } else {
+            let today = calendar.parts_of(day)
+            if r.every == Every.Year and r.months.len == 0 { r.months = [today.month] }
+            if r.every == Every.Year or r.every == Every.Month { r.month_days = [today.day] }
+        }
+    }
+    return r
+}
+
+// One year, month, week, day, hour, minute or second of the rule: where it begins, what it gives, and which is next.
+struct Turn { begin: Int, found: List[Int], work: Int, next: Int }
+
+// Later than every moment there is.
+const OVER = 999999999999
+
+fn first_of_week(r: Rule, day: Int) -> Int = day - rest(calendar.weekday_of(day) - r.week_start, 7)
+fn unit(every: Every) -> Int = match every { Hour => 3600, Minute => 60, _ => 1 }
+
+// The turn that holds a moment, or the last one before it.
+fn turn_at(r: Rule, start: Int, at: Int) -> Int {
+    let a = down(start, DAY)
+    let b = down(at, DAY)
+    match r.every {
+        Year => return (calendar.parts_of(b).year - calendar.parts_of(a).year) / r.interval,
+        Month => {
+            let x = calendar.parts_of(a)
+            let y = calendar.parts_of(b)
+            return (y.year * 12 + y.month - x.year * 12 - x.month) / r.interval
+        },
+        Week => return (first_of_week(r, b) - first_of_week(r, a)) / 7 / r.interval,
+        Day => return (b - a) / r.interval,
+        _ => {
+            let u = unit(r.every)
+            return (down(at, u) - down(start, u)) / r.interval
+        }
+    }
+}
+fn one_turn(r: Rule, start: Int, turn: Int) -> Turn {
+    let day = down(start, DAY)
+    let ahead = turn * r.interval
+    match r.every {
+        Year => {
+            let year = calendar.parts_of(day).year + ahead
+            if year > 9999 { return over(turn) }
+            return days_turn(r, calendar.number_of(year, 1, 1), calendar.year_days(year), turn)
+        },
+        Month => {
+            let p = calendar.parts_of(day)
+            let months = p.year * 12 + p.month - 1 + ahead
+            if months / 12 > 9999 { return over(turn) }
+            return days_turn(r, calendar.number_of(months / 12, months % 12 + 1, 1), calendar.month_days(months / 12, months % 12 + 1), turn)
+        },
+        Week => return days_turn(r, first_of_week(r, day) + ahead * 7, 7, turn),
+        Day => return days_turn(r, day + ahead, 1, turn),
+        _ => return short_turn(r, start, turn)
+    }
+}
+// What looking at one day costs: more when the rule has long lists.
+fn cost(r: Rule) -> Int = 1 + (r.days.len + r.month_days.len + r.year_days.len + r.weeks.len) / 16
+fn over(turn: Int) -> Turn = Turn { begin: OVER, found: [], work: 1, next: turn + 1 }
+fn days_turn(r: Rule, first: Int, days: Int, turn: Int) -> Turn {
+    if first > LAST_DAY { return over(turn) }
+    let times = r.hours.len * r.minutes.len * r.seconds.len
+    var found: List[Int] = []
+    for day in first..(first + days) {
+        // One year with every second of it would be 31 million starts. `expand` turns this into an error.
+        if found.len + times > MOST_WORK { return Turn { begin: first * DAY, found: [], work: MOST_WORK + 1, next: turn + 1 } }
+        if day >= FIRST_DAY and day <= LAST_DAY and wanted(r, day) {
+            for h in r.hours { for m in r.minutes { for s in r.seconds { found.push(day * DAY + h * 3600 + m * 60 + s) } } }
+        }
+    }
+    return Turn { begin: first * DAY, found: picked(r, found), work: days * cost(r) + found.len, next: turn + 1 }
+}
+// Hours, minutes and seconds. What a day, hour or minute rules out is skipped as a whole.
+fn short_turn(r: Rule, start: Int, turn: Int) -> Turn {
+    let u = unit(r.every)
+    let base = down(start, u) * u
+    let at = base + turn * r.interval * u
+    let day = down(at, DAY)
+    if day > LAST_DAY { return over(turn) }
+    let left = rest(at, DAY)
+    var ready = at
+    if not wanted(r, day) { ready = (day + 1) * DAY } else {
+        if r.hours.len > 0 and not r.hours.contains(left / 3600) { ready = at - left % 3600 + 3600 } else {
+            if r.every != Every.Hour and r.minutes.len > 0 and not r.minutes.contains(left % 3600 / 60) { ready = at - left % 60 + 60 }
+        }
+    }
+    if ready > at {
+        let step = r.interval * u
+        return Turn { begin: at, found: [], work: cost(r), next: (ready - base + step - 1) / step }
+    }
+    var found: List[Int] = []
+    match r.every {
+        Hour => { for m in r.minutes { for s in r.seconds { found.push(at + m * 60 + s) } } },
+        Minute => { for s in r.seconds { found.push(at + s) } },
+        _ => { if r.seconds.len == 0 or r.seconds.contains(left % 60) { found.push(at) } }
+    }
+    return Turn { begin: at, found: picked(r, found), work: cost(r) + found.len, next: turn + 1 }
+}
+// BYSETPOS: only the first, the last and so on of one turn.
+fn picked(r: Rule, found: List[Int]) -> List[Int] {
+    if r.positions.len == 0 { return found }
+    var out: List[Int] = []
+    for p in r.positions {
+        let i = if p > 0 { p - 1 } else { found.len + p }
+        if i >= 0 and i < found.len { out.push(found[i]) }
+    }
+    return in_order(out)
+}
+// Whether a day passes every BY part that is about days.
+fn wanted(r: Rule, day: Int) -> Bool {
+    let p = calendar.parts_of(day)
+    if r.months.len > 0 and not r.months.contains(p.month) { return false }
+    let in_month = calendar.month_days(p.year, p.month)
+    if r.month_days.len > 0 and not r.month_days.contains(p.day) and not r.month_days.contains(p.day - in_month - 1) { return false }
+    let in_year = calendar.year_days(p.year)
+    let nth = day - calendar.number_of(p.year, 1, 1) + 1
+    if r.year_days.len > 0 and not r.year_days.contains(nth) and not r.year_days.contains(nth - in_year - 1) { return false }
+    if r.weeks.len > 0 {
+        // A week belongs to the year that holds its fourth day.
+        let middle = first_of_week(r, day) + 3
+        let year = calendar.parts_of(middle).year
+        let place = middle - calendar.number_of(year, 1, 1)
+        let week = place / 7 + 1
+        let weeks = (calendar.year_days(year) - 1 - place % 7) / 7 + 1
+        if not r.weeks.contains(week) and not r.weeks.contains(week - weeks - 1) { return false }
+    }
+    if r.days.len == 0 { return true }
+    let today = calendar.weekday_of(day)
+    let month_counts = r.every == Every.Month or r.months.len > 0
+    let place = if month_counts { p.day } else { nth }
+    let size = if month_counts { in_month } else { in_year }
+    for d in r.days {
+        if d.day == today and (d.nth == 0 or d.nth == (place - 1) / 7 + 1 or d.nth == -((size - place) / 7 + 1)) { return true }
+    }
+    return false
+}
+
+// For the tests: the starts as text.
+fn shown(start: Text, rule: Text, from: Text, to: Text) -> Text! {
+    let s = try parse_moment(start)
+    var out: List[Text] = []
+    for at in try expand(try parse_rule(rule), s, (try parse_moment(from)).at, (try parse_moment(to)).at, 1000) { out.push(try (Moment { at: at, clock: s.clock }).text()) }
+    return out.join(" ")
+}
+fn up_to(from: Int, to: Int) -> Text {
+    var out: List[Text] = []
+    for i in from..to { out.push("{i}") }
+    return out.join(",")
+}
+fn refused(rule: Text) -> Bool {
+    let r = parse_rule(rule) catch _ { return true }
+    return r.interval < 0
+}
+fn why(start: Text, rule: Text) -> Text = shown(start, rule, "20260101", "20270101") catch e { e }
+
+test "moments are read and written back" {
+    for t in ["20261226", "20261226T093005", "20261226T093005Z", "00010101", "99991231T235959", "19691231T235959Z", "20240229"] { expect (try (try parse_moment(t)).text()) == t }
+    expect (try parse_moment("19700101T000000Z")).at == 0
+    expect (try parse_moment("20161231T235960Z")).at == (try parse_moment("20161231T235959Z")).at
+    for t in ["", "2026122", "20261226T", "20261226T0930", "20261226 093005", "20261226T240000", "20261226T096000", "20261226T093061", "20261226T093005z", "20261226T093005ZZ", "20260230T000000"] {
+        let m = parse_moment(t) catch _ { Moment { at: -1, clock: Clock.Day } }
+        expect m.at == -1
+    }
+}
+test "the plain rules" {
+    expect (try shown("20260101", "FREQ=DAILY;COUNT=3", "20260101", "20270101")) == "20260101 20260102 20260103"
+    expect (try shown("20260101T090000", "FREQ=WEEKLY;UNTIL=20260115T090000", "20260101", "20270101")) == "20260101T090000 20260108T090000 20260115T090000"
+    expect (try shown("20260131", "FREQ=MONTHLY", "20260101", "20260801")) == "20260131 20260331 20260531 20260731"
+    expect (try shown("20240229", "FREQ=YEARLY", "20240101", "20330101")) == "20240229 20280229 20320229"
+    // A value that is there twice counts once, and positions that meet do too.
+    expect (try shown("20260101", "FREQ=MONTHLY;BYDAY=TH,TH,1TH;BYSETPOS=1,1,-5,-1", "20260101", "20260301")) == "20260101 20260129 20260205 20260226"
+}
+test "rules from RFC 5545" {
+    // Every other week on Tuesday and Sunday: the first day of the week changes the answer.
+    expect (try shown("19970805T090000", "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO", "19970101", "19980101")) == "19970805T090000 19970810T090000 19970819T090000 19970824T090000"
+    expect (try shown("19970805T090000", "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU", "19970101", "19980101")) == "19970805T090000 19970817T090000 19970819T090000 19970831T090000"
+    // The second to last weekday of the month.
+    expect (try shown("19970929T090000", "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-2", "19970901", "19971201")) == "19970929T090000 19971030T090000 19971127T090000"
+    // The day of an election in the United States.
+    expect (try shown("19961105T090000", "FREQ=YEARLY;INTERVAL=4;BYMONTH=11;BYDAY=TU;BYMONTHDAY=2,3,4,5,6,7,8", "19960101", "20050101")) == "19961105T090000 20001107T090000 20041102T090000"
+    // Monday of week 20, and the 20th Monday of the year.
+    expect (try shown("19970512T090000", "FREQ=YEARLY;BYWEEKNO=20;BYDAY=MO", "19970101", "20000101")) == "19970512T090000 19980511T090000 19990517T090000"
+    expect (try shown("19970519T090000", "FREQ=YEARLY;BYDAY=20MO", "19970101", "20000101")) == "19970519T090000 19980518T090000 19990517T090000"
+    // Days that do not exist are left out.
+    expect (try shown("20070115T090000", "FREQ=MONTHLY;BYMONTHDAY=15,30;COUNT=5", "20070101", "20080101")) == "20070115T090000 20070130T090000 20070215T090000 20070315T090000 20070330T090000"
+    expect (try shown("19970902T090000", "FREQ=HOURLY;INTERVAL=3;UNTIL=19970902T170000", "19970101", "19980101")) == "19970902T090000 19970902T120000 19970902T150000"
+    expect (try shown("19970902T090000", "FREQ=MINUTELY;INTERVAL=90;COUNT=4", "19970101", "19980101")) == "19970902T090000 19970902T103000 19970902T120000 19970902T133000"
+}
+test "weeks around New Year" {
+    // 2052-12-30 is in the first of 52 weeks of 2053. 2039-01-02 is in the last of 52 weeks of 2038, so not in a week 53.
+    for rule in ["1", "-52"] { expect (try shown("20521230", "FREQ=YEARLY;BYWEEKNO={rule}", "20521201", "20530101")) == "20521230" }
+    expect (try shown("20380110", "FREQ=YEARLY;BYWEEKNO=53;BYDAY=SU", "20380111", "20390201")) == ""
+    expect (try shown("20380110", "FREQ=YEARLY;BYWEEKNO=52;BYDAY=SU", "20380111", "20390201")) == "20390102"
+    // 1970 has 53 weeks, and the first one began in 1969.
+    expect (try shown("19691201", "FREQ=YEARLY;BYWEEKNO=-53;BYDAY=TU", "19691202", "19700201")) == "19691230"
+}
+test "a window in the middle gives the same as the whole" {
+    for rule in ["FREQ=DAILY;INTERVAL=5", "FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,SU;WKST=SU", "FREQ=MONTHLY;INTERVAL=2;BYDAY=-1FR", "FREQ=YEARLY;BYWEEKNO=1,-1;BYDAY=MO,SU", "FREQ=HOURLY;INTERVAL=7;BYDAY=TU", "FREQ=MONTHLY;BYDAY=SA;BYSETPOS=2,-1"] {
+        let r = try parse_rule(rule)
+        let s = try parse_moment("20230315T101500")
+        let whole = try expand(r, s, s.at, s.at + 1500 * DAY, 10000)
+        for shift in [0, 1, 29, 364, 1111] {
+            let from = s.at + shift * DAY + shift
+            let to = from + 97 * DAY
+            expect (try expand(r, s, from, to, 10000)) == whole.filter(fn(at) = at >= from and at < to)
+        }
+    }
+}
+test "the start always counts" {
+    // 2026-01-01 is a Thursday, and the rule asks for Mondays.
+    expect (try shown("20260101", "FREQ=WEEKLY;BYDAY=MO;COUNT=3", "20260101", "20270101")) == "20260101 20260105 20260112"
+    expect (try shown("20260101", "FREQ=WEEKLY;BYDAY=MO;COUNT=1", "20260101", "20270101")) == "20260101"
+    expect (try shown("20260101", "FREQ=DAILY;UNTIL=20251231", "20260101", "20270101")) == "20260101"
+}
+test "extra dates and exceptions" {
+    let start = try parse_moment("20260101")
+    let all = try occurrences(Option.Some(try parse_rule("FREQ=DAILY;COUNT=4")), start, [try parse_moment("20260110"), try parse_moment("20260102"), try parse_moment("20270101")], [try parse_moment("20260103"), try parse_moment("20260301")], start.at, start.at + 300 * DAY, 100)
+    expect all.map(fn(at) = (at - start.at) / DAY) == [0, 1, 3, 9]
+    // An exception can take away the start itself, and COUNT still counts it.
+    let without = try occurrences(Option.Some(try parse_rule("FREQ=DAILY;COUNT=2")), start, [], [start], start.at, start.at + 9 * DAY, 100)
+    expect without == [start.at + DAY]
+    expect (try occurrences(Option.None, start, [], [], start.at, start.at + 1, 1)) == [start.at]
+    let mixed = occurrences(Option.None, start, [], [try parse_moment("20260101T000000")], start.at, start.at + 1, 1) catch _ { [-1] }
+    expect mixed == [-1]
+}
+test "rules that are refused" {
+    for t in ["", ";", "FREQ", "FREQ=", "FREQ=OFTEN", "INTERVAL=2", "FREQ=DAILY;", "FREQ=DAILY;FREQ=DAILY", "FREQ=DAILY;INTERVAL=0", "FREQ=DAILY;INTERVAL=-1", "FREQ=DAILY;INTERVAL=9999999999999999999999", "FREQ=DAILY;COUNT=0", "FREQ=DAILY;COUNT=2;UNTIL=20260101", "FREQ=DAILY;UNTIL=2026", "FREQ=DAILY;BYHOUR=24", "FREQ=DAILY;BYMINUTE=60", "FREQ=DAILY;BYSECOND=61", "FREQ=DAILY;BYMONTH=0", "FREQ=DAILY;BYMONTH=13", "FREQ=MONTHLY;BYMONTHDAY=0", "FREQ=MONTHLY;BYMONTHDAY=32", "FREQ=MONTHLY;BYMONTHDAY=1,,2", "FREQ=WEEKLY;BYMONTHDAY=1", "FREQ=DAILY;BYYEARDAY=1", "FREQ=MONTHLY;BYWEEKNO=1", "FREQ=WEEKLY;BYDAY=1MO", "FREQ=YEARLY;BYWEEKNO=1;BYDAY=1MO", "FREQ=MONTHLY;BYDAY=0MO", "FREQ=MONTHLY;BYDAY=54MO", "FREQ=MONTHLY;BYDAY=M", "FREQ=MONTHLY;BYDAY=XX", "FREQ=DAILY;BYSETPOS=1", "FREQ=DAILY;WKST=1MO", "FREQ=DAILY;SKIP=OMIT", "FREQ=DAILY;X-MINE=1", "FREQ = DAILY", "RRULE:FREQ=DAILY"] { expect refused(t) }
+    expect not refused("freq=weekly;byday=mo,fr;wkst=su")
+    expect not refused("FREQ=MONTHLY;BYDAY=+1MO,-1SU")
+}
+test "clocks are never mixed" {
+    expect why("20260101", "FREQ=DAILY;UNTIL=20260102T000000") == "UNTIL is on another clock than the start"
+    expect why("20260101T090000", "FREQ=DAILY;UNTIL=20260102") == "UNTIL is on another clock than the start"
+    expect why("20260101T090000", "FREQ=DAILY;UNTIL=20260102T000000Z") == "UNTIL is on another clock than the start"
+    expect why("20260101", "FREQ=HOURLY") == "a whole-day event can not repeat within a day"
+    // Whoever knows the zone can put the end on the event's clock.
+    let start = try parse_moment("20260101T090000")
+    let r = try (try parse_rule("FREQ=DAILY;UNTIL=20260102T150000Z")).ending(try parse_moment("20260102T090000"))
+    expect (try expand(r, start, start.at, start.at + 9 * DAY, 9)).len == 2
+}
+test "a rule can never run without an end" {
+    // February 30th never comes.
+    expect (try shown("20260101", "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30", "20260102", "20990101")) == ""
+    expect why("20260101T000000", "FREQ=SECONDLY") == "there are more than 1000 starts"
+    let start = try parse_moment("00010101T000000")
+    let end = (try parse_moment("99991231T235959")).at + 1
+    let busy = expand(try parse_rule("FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=30"), start, start.at, end, 10) catch e { if e == "this rule takes too much work" { [] } else { [1] } }
+    expect busy.len == 0
+    // One turn alone can be too much, and long lists do not make it slow.
+    let all_day = "BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR={up_to(0, 24)};BYMINUTE={up_to(0, 60)};BYSECOND={up_to(0, 60)}"
+    for every in ["YEARLY", "MONTHLY"] { expect why("20260101T000000", "FREQ={every};{all_day}") == "this rule takes too much work" }
+    let slow = try parse_rule("FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=30,{up_to(1, 32)};BYYEARDAY={up_to(100, 367)}")
+    let stopped = expand(slow, start, start.at, end, 10) catch e { if e == "this rule takes too much work" { [] } else { [1] } }
+    expect stopped.len == 0
+    // The last days there are, and a step that goes far beyond them. 9999-12-31 is a Friday.
+    let last = try parse_moment("99991230")
+    for rule in ["FREQ=DAILY", "FREQ=WEEKLY;BYDAY=TH,FR", "FREQ=MONTHLY;BYMONTHDAY=30,31", "FREQ=YEARLY;BYYEARDAY=-1,-2"] { expect (try expand(try parse_rule(rule), last, last.at, last.at + 999 * DAY, 9)).len == 2 }
+    for every in ["YEARLY", "MONTHLY", "WEEKLY", "DAILY"] { expect (try expand(try parse_rule("FREQ={every};INTERVAL=999999999"), last, last.at, last.at + 999 * DAY, 9)).len == 1 }
+}
