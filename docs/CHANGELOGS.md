@@ -1,7 +1,13 @@
 # Changelogs
 
-2026-12-26 — Initial official plan: source identity, scope, capabilities, architecture, privacy, interoperability, platform delivery, research, roadmap and acceptance requirements recorded. No application release or runtime changes.
+Internal document revision: rev.1. External version: 0.1.0. Last edited: 2026-12-26T17:39:52+00:00.
 
-2026-12-26 — Core foundation (#2): civil dates and free time in Codi, with tests.
+There is no application release yet. These are changes to the source.
 
-2026-12-26 — Repeating events: RRULE, RDATE and EXDATE in Codi, compared with python-dateutil. Days can be numbered and turned back into dates. The competitive objectives moved to the required file name. No application release.
+## 2026-12-26
+
+- **Documents:** describe what exists today, how it is tested and what is protected. Each changed document now has a revision and the time of its last edit.
+- **Repeating events** ([#3](https://github.com/GoreeCloud/Calendar/pull/3)): RRULE, RDATE and EXDATE in Codi, compared with python-dateutil. Day numbers and days of the week. Each check runs once for a pull request. The competitive objectives moved to the required file name.
+- **Security fix before the merge of #3:** the work limit also counts inside one year or month, so a single rule can't fill the memory.
+- **Core foundation** ([#2](https://github.com/GoreeCloud/Calendar/pull/2)): dates and free time in Codi, with tests.
+- **Start:** the plan for scope, architecture, privacy, integrations, platforms and acceptance.

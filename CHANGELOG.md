@@ -1,7 +1,5 @@
 # Changelog
 
-2026-12-26: planning documentation only; no release.
+Internal document revision: rev.1. External version: 0.1.0. Last edited: 2026-12-26T17:39:52+00:00.
 
-Development checkpoint: Codi civil dates and availability primitives, with tests; no release.
-
-Development checkpoint: repeating events in the Codi core; no release. Details: docs/CHANGELOGS.md.
+The changes are listed in [docs/CHANGELOGS.md](docs/CHANGELOGS.md).
