@@ -1,5 +1,17 @@
 # Planned features
 
+Internal document revision: rev.1. External version: 0.1.0. Last edited: 2026-12-26T17:39:52+00:00.
+
+## Next in the core
+
+1. **Time zones** that calendar files carry (VTIMEZONE). Accepted when hours that are skipped or happen twice are handled by a clear rule, and an unknown zone is refused.
+2. **Reading and writing iCalendar events.** Accepted when an event comes back the same, also with parts that Calendar does not know.
+3. **A changed single occurrence** (RECURRENCE-ID). Accepted when moving, changing or removing one day leaves the rest of the series alone.
+
+Named time zones wait for [Codi #45](https://github.com/GoreeCloud/codi/issues/45). The dates and rules beneath repeating events are built: see [Implemented features](IMPLEMENTED%20FEATURES.md). Editing them on a screen is not.
+
+## The whole product
+
 The project requires day/week/month/year/agenda/timeline/table/multi-calendar/overview/family/planning/availability views; filters, zoom, working hours, custom week starts, time zones, categories, density, keyboard navigation; event create/edit/duplicate/move/cancel/archive/restore/export; recurrence with individual/future/all-series editing; RSVP, guest permissions, organizer controls, attachments, locations, descriptions, links, notes, contacts, multiple reminders, sound, snooze, persistent reminders, escalation, custom colors/icons/labels/types, free/busy/tentative/out-of-office/focus, groups/folders/workspaces/profiles, read/free-busy/contributor/editor/admin permissions, holidays/sports/community ICS feeds, search and saved filters, printing, RTL, locale and alternative calendars. Quick/advanced editors and templates for appointments, birthdays, anniversaries, holidays, family, travel, routines, medication reminders, bills, meetings, reservations and custom types.
 
 Bookings: personal/custom pages, expiring/password/invite-only links, weekly/rotating schedules and exceptions, one-to-one/group/collective/recurring bookings, rooms/equipment/vehicles, capacity/seat reservations/waitlists, minimum notice/buffers/windows/limits, conditional forms, weighted round-robin and eligibility, auto/manual approval, cancellation/reschedule, workflows, reminders, temporary holds and race-safe confirmation, website embeds, custom branding/domains, optional payment-provider integration with no platform fees. Guests do not require accounts unless policy requires verified identity.
