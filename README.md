@@ -4,7 +4,9 @@ Your time. Your plans. Your privacy.
 
 Planned native, open-source, self-hosted calendar, appointment scheduling, availability and task time-planning platform, built to interoperate with CalDAV and GoreeCloud DAV. No ads, paid tiers or required hosted service.
 
-**Status: documentation-only planning baseline. No application, release, deployment or usable runtime.**
+**Status: development foundation; no application, release, deployment or usable runtime.**
+
+Initial documentation-only planning baseline is extended by a tested pure core. See [core foundation](docs/CORE%20FOUNDATION.md).
 
 ## Plans
 - [Architecture](docs/ARCHITECTURE.md)

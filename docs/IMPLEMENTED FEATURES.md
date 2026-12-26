@@ -1,3 +1,3 @@
 # Implemented features
 
-Calendar has no application code, release, deployment, verified runtime feature, benchmark or production integration at this planning baseline. Existing DAV capabilities are separate development evidence, not Calendar implementation. Document/repository establishment is administrative evidence only. All planned features remain planned until exact-revision tests and qualification demonstrate otherwise.
+Development foundation only: civil date validation and next-day arithmetic; half-open interval overlap and bounded free-range calculation in Codi. See [core foundation](CORE%20FOUNDATION.md). No application, server, persistence, full recurrence, deployment or release.
