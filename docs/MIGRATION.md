@@ -1,0 +1,3 @@
+# Migration
+
+The project requires synthetic rehearsal, inventory calendars/UIDs/recurrences/ACLs/attachments/timezones, preserve source originals and backups, read-only import preview and unsupported field report, compare round-trip counts and content hashes where meaningful, test incremental sync and rollback. Existing CalDAV authority stays until DAV separately qualified and approved. External imports use ICS or supported APIs with user consent, scoped credentials and explicit read-only versus write capability; no silent duplicates or deletions. Strict E2EE export/import requires explicit user disclosure and protected recovery. Freeze writes and reconcile only under authorized cutover; never move live data in planning.

@@ -1,0 +1,3 @@
+# API specification
+
+The project proposes versioned OpenAPI/JSON Schema REST endpoints /api/v1/{calendars,events,recurrences,availability,booking-types,booking-holds,bookings,planner,invitations,reminders,integrations,sync,search,admin}. ETag/If-Match and idempotency keys for mutations, cursor paging, typed errors, explicit scope and authorization, bounded date ranges, audit receipts and dry-run for bulk/restore. Guest APIs expose only permitted slots, holds and booking status. Webhooks signed, replay-protected, minimal metadata, retry with backoff, dead-letter repair; SDK generated from reviewed contract. No endpoints implemented.
