@@ -109,6 +109,9 @@ pub fn parse_rule(source: Text) -> Rule! {
 }
 // When the rule ends, if it says so.
 pub fn Rule.until(r: Rule) -> Moment? = r.until
+pub fn Rule.every(r: Rule) -> Every = r.every
+// Whether it ends after a number of starts.
+pub fn Rule.has_count(r: Rule) -> Bool = r.count > 0
 // The same rule with its end on another clock. RFC 5545 writes the end in UTC when the event has a time zone, so
 // whoever knows the zone turns it into the event's own clock first.
 pub fn Rule.ending(r: Rule, end: Moment) -> Rule! {

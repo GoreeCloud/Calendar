@@ -1,6 +1,6 @@
 # Core foundation
 
-Internal document revision: rev.1. External version: 0.1.0. Last edited: 2026-12-26T17:39:52+00:00.
+Internal document revision: rev.2. External version: 0.1.0. Last edited: 2026-12-26T18:41:17+00:00.
 
 What the Calendar core does today, how it behaves and what it leaves to others. Everything here is original Codi code. No third-party source is imported.
 
@@ -8,7 +8,9 @@ What the Calendar core does today, how it behaves and what it leaves to others. 
 | --- | --- |
 | `engine/calendar.codi` | Dates, days of the week and free time |
 | `engine/recurrence.codi` | Times and repeating events |
-| `engine/expand.codi` | A small program for the tests: it answers one question about a rule on each line |
+| `engine/ical.codi` | The outer form of an iCalendar file: lines, parameters and parts |
+| `engine/zone.codi` | Time zones, and the starts of an event in one |
+| `engine/expand.codi`, `engine/zones.codi` | Small programs for the tests: they answer one question on each line |
 
 The compiler is Codi 0.0.32 at commit `1f050263a2e5f610f72a16bbd9b139dda830c873`. CI builds it from source.
 
@@ -37,8 +39,29 @@ The engine reads the value of an RRULE and lists the starts of an event in a win
 - **BYWEEKNO** counts a week for the calendar year in which its day falls. RFC 5545 does not say which year INTERVAL should use for a week that crosses New Year.
 - **Second 60** is read as 59, as RFC 5545 allows for programs without leap seconds.
 
+## iCalendar files
+
+`engine/ical.codi` reads the outer form of a file, as in RFC 5545, section 3.1, and writes it back.
+
+- **Nothing is lost.** It does not know what a line means, so a part that Calendar has never seen comes back unchanged. Names are written in capitals, because the standard makes no difference there.
+- **Tolerant where it is safe:** bare line ends, empty lines and a mark at the front are accepted. A line that was cut in the middle of a letter is joined correctly.
+- **Refused:** parts that are not closed or cross each other, lines without a name or value, open quotes and control characters.
+- **Writing is checked too.** A value that would break out of its line is an error, so nobody can slip a guest or another event into a file. Lines have at most 75 bytes, and a letter is never cut.
+- **Bounded:** 8 MiB, 200,000 lines, 1,000 parameter values on a line, and 8 parts inside each other.
+
+## Time zones
+
+`engine/zone.codi` reads the time zones that a calendar file carries (VTIMEZONE). The zone of the computer is never used.
+
+- **A time that is skipped** when the clocks go forward is read with the clock from before the change, so 2:30 becomes 3:30. **A time that happens twice** means the first one. RFC 5545, section 3.3.5, says so. The answer also tells that this happened, and gives the second moment.
+- **An event keeps its hour.** A rule runs on the wall clock, so 9:00 stays 9:00 when the clocks change. A start in a skipped hour is moved, not dropped, so that a reminder still comes. RFC 5545 says both things in section 3.3.10.
+- **UNTIL has to be in UTC** for an event with a time zone, as the standard asks.
+- **Before the first change that a zone tells,** the clock that was right until then counts. The standard leaves that open.
+- **Refused:** zones without a name or parts, changes that are not in local time, distances from UTC that do not exist, and rules that are not yearly.
+- **Bounded:** 2,000 parts, 60 rules and 10,000 changes. A rule that found nothing for a hundred years is an error.
+
 ## Not built
 
-Time zones, a changed single occurrence (RECURRENCE-ID), RDATE with a period, whole iCalendar files, storage, DAV, reservations and screens. Codi can't resolve named time zones yet ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)), so a local time is never quietly treated as UTC.
+The meaning of an event in a file, a changed single occurrence (RECURRENCE-ID), RDATE with a period, storage, DAV, reservations and screens. A zone that is known only by its name can't be used yet: Codi has no time zone database ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)). A local time is never quietly treated as UTC.
 
 [Testing](TESTING.md) says how all of this is checked.

@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Answers questions about time zones. Used to compare the engine with other calendars.
+//
+// The input is an iCalendar file with time zones, a line with `====`, and one question on each line:
+//
+//     L ZONE TIME              which moment is this time on the wall
+//     U ZONE MOMENT            how many seconds is the wall ahead of UTC at this moment
+//     R ZONE START FROM TO RULE    the starts of an event between two moments
+use ical
+use recurrence
+use zone
+
+fn find(zones: List[zone.Zone], id: Text) -> zone.Zone! = try zones.find(fn(z) = z.id == id).or_fail("this zone is not in the file")
+fn at(t: Text) -> Int! = (try recurrence.parse_moment(t)).at
+fn utc(n: Int) -> Text! = try (recurrence.Moment { at: n, clock: recurrence.Clock.Utc }).text()
+
+fn answer(zones: List[zone.Zone], line: Text) -> Text! {
+    let q = line.split(" ")
+    if q.len < 3 { fail "this is not a question" }
+    let z = try find(zones, q[1])
+    match q[0] {
+        "L" => {
+            let a = try z.answer(try at(q[2]))
+            let word = match a.meaning { Exact => "exact", Skipped => "skipped", Twice => "twice" }
+            return "{word} {try utc(a.at)} {try utc(a.later)}"
+        },
+        "U" => return "{try z.ahead(try at(q[2]))}",
+        "R" => {
+            if q.len != 6 { fail "this is not a question" }
+            var out: List[Text] = []
+            for s in try z.occurrences(Option.Some(try recurrence.parse_rule(q[5])), try recurrence.parse_moment(q[2]), [], [], try at(q[3]), try at(q[4]), 10000) { out.push(try utc(s.at)) }
+            return out.join(" ")
+        },
+        _ => fail "this is not a question"
+    }
+}
+
+fn main() -> ! uses io {
+    let parts = (try read_input()).split("\n====\n")
+    if parts.len != 2 { fail "expected a file with time zones, ==== and questions" }
+    var zones: List[zone.Zone] = []
+    for c in try ical.parse(parts[0]) { for inner in c.components { if inner.name == "VTIMEZONE" { zones.push(try zone.read(inner)) } } }
+    for line in parts[1].split("\n") {
+        if line != "" { print(answer(zones, line) catch why { "error: {why}" }) }
+    }
+}

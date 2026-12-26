@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The outer form of an iCalendar file, as in RFC 5545, section 3.1: lines, their parameters, and what is inside what.
+//
+// It does not know what a line means, so nothing is lost: a part that Calendar has never seen comes back unchanged.
+// Names are written in capitals, because RFC 5545 makes no difference there.
+
+pub struct Param { pub name: Text, pub values: List[Text] }
+pub struct Property { pub name: Text, pub params: List[Param], pub value: Text }
+pub struct Component { pub name: Text, pub properties: List[Property], pub components: List[Component] }
+
+// A file comes from outside, so its size and depth are limited.
+const MOST_BYTES = 8388608
+const MOST_LINES = 200000
+const MOST_DEPTH = 8
+// Parameters and their values on one line. Many guests are many lines, not one.
+const MOST_VALUES = 1000
+
+// Reads everything in a file, which mostly is one VCALENDAR.
+pub fn parse(source: Text) -> List[Component]! {
+    var open: List[Component] = []
+    var done: List[Component] = []
+    for line in try unfold(source) {
+        let p = try parse_line(line)
+        match p.name {
+            "BEGIN" => {
+                if open.len >= MOST_DEPTH { fail "parts are inside each other too deep" }
+                open.push(Component { name: try inner_name(p), properties: [], components: [] })
+            },
+            "END" => {
+                let name = try inner_name(p)
+                if open.len == 0 or open[open.len - 1].name != name { fail "END:{name} does not close what is open" }
+                let last = open.pop()
+                if open.len > 0 { open[open.len - 1].components.push(last) } else { done.push(last) }
+            },
+            _ => {
+                if open.len == 0 { fail "{p.name} stands outside of everything" }
+                open[open.len - 1].properties.push(p)
+            }
+        }
+    }
+    if open.len > 0 { fail "{open[open.len - 1].name} is not closed" }
+    if done.len == 0 { fail "there is nothing in this file" }
+    return done
+}
+fn inner_name(p: Property) -> Text! {
+    let name = capitals(p.value)
+    if p.params.len > 0 or not is_name(name) { fail "{p.name} needs a plain name" }
+    return name
+}
+
+// Joins the lines that were cut in two. A cut can be in the middle of a letter, so this works with bytes.
+fn unfold(source: Text) -> List[Text]! {
+    if source.len > MOST_BYTES { fail "this file is too large" }
+    // Some programs put three invisible bytes in front.
+    let marked = source.len >= 3 and source.byte(0) == 239 and source.byte(1) == 187 and source.byte(2) == 191
+    let raw = (if marked { source.slice(3, source.len) } else { source }).split("\n")
+    if raw.len > MOST_LINES { fail "this file has too many lines" }
+    var out: List[Text] = []
+    var pieces: List[Text] = []
+    for r in raw {
+        let line = if r.ends_with("\r") { r.slice(0, r.len - 1) } else { r }
+        if line.len > 0 {
+            if line.byte(0) == 32 or line.byte(0) == 9 {
+                if pieces.len == 0 { fail "the first line can not continue another" }
+                pieces.push(line.slice(1, line.len))
+            } else {
+                if pieces.len > 0 { out.push(pieces.join("")) }
+                pieces = [line]
+            }
+        }
+    }
+    if pieces.len > 0 { out.push(pieces.join("")) }
+    return out
+}
+
+// Reads one line, such as `DTSTART;TZID="Here, there":20261226T093000`.
+pub fn parse_line(line: Text) -> Property! {
+    if not is_clean(line) { fail "a line holds a control character" }
+    var at = stop(line, 0)
+    let name = capitals(line.slice(0, at))
+    if not is_name(name) { fail "a line does not begin with a name" }
+    var params: List[Param] = []
+    var count = 0
+    while at < line.len and line.byte(at) == 59 {
+        let from = at + 1
+        at = from
+        while at < line.len and line.byte(at) != 61 and line.byte(at) != 58 and line.byte(at) != 59 { at += 1 }
+        let key = capitals(line.slice(from, at))
+        if not is_name(key) or at >= line.len or line.byte(at) != 61 { fail "{name} has a parameter without a name or value" }
+        var values: List[Text] = []
+        var more = true
+        while more {
+            count += 1
+            if count > MOST_VALUES { fail "{name} has too many parameters" }
+            at += 1
+            if at < line.len and line.byte(at) == 34 {
+                let begin = at + 1
+                at = begin
+                while at < line.len and line.byte(at) != 34 { at += 1 }
+                if at >= line.len { fail "{name} has a quote that is not closed" }
+                values.push(line.slice(begin, at))
+                at += 1
+            } else {
+                let begin = at
+                at = stop(line, at)
+                values.push(line.slice(begin, at))
+            }
+            more = at < line.len and line.byte(at) == 44
+        }
+        params.push(Param { name: key, values: values })
+    }
+    if at >= line.len or line.byte(at) != 58 { fail "{name} has no value" }
+    return Property { name: name, params: params, value: line.slice(at + 1, line.len) }
+}
+// The next `;`, `:`, `,` or `"`, or the end.
+fn stop(t: Text, from: Int) -> Int {
+    var at = from
+    while at < t.len {
+        let b = t.byte(at)
+        if b == 59 or b == 58 or b == 44 or b == 34 { return at }
+        at += 1
+    }
+    return at
+}
+
+// Writes what `parse` reads. A value that would break the file is an error, so nothing can be slipped in.
+pub fn Component.text(c: Component) -> Text! {
+    var out: List[Text] = []
+    try write(c, 1, var out)
+    return out.join("\r\n") + "\r\n"
+}
+fn write(c: Component, depth: Int, var out: List[Text]) -> ! {
+    if depth > MOST_DEPTH { fail "parts are inside each other too deep" }
+    if not is_name(c.name) { fail "a part has no plain name" }
+    out.push("BEGIN:{c.name}")
+    for p in c.properties {
+        if p.name == "BEGIN" or p.name == "END" { fail "{p.name} is not a property" }
+        fold(try p.text(), var out)
+    }
+    for inner in c.components { try write(inner, depth + 1, var out) }
+    out.push("END:{c.name}")
+}
+// One line, not cut yet.
+pub fn Property.text(p: Property) -> Text! {
+    if not is_name(p.name) or not is_clean(p.value) { fail "a property can not be written as it is" }
+    var line = p.name
+    for param in p.params {
+        if not is_name(param.name) or param.values.len == 0 { fail "{p.name} has a parameter without a name or value" }
+        var values: List[Text] = []
+        for v in param.values {
+            if not is_clean(v) or v.contains("\"") { fail "{p.name} has a parameter that can not be written" }
+            values.push(if stop(v, 0) < v.len { "\"" + v + "\"" } else { v })
+        }
+        line += ";" + param.name + "=" + values.join(",")
+    }
+    return line + ":" + p.value
+}
+// RFC 5545 asks for at most 75 bytes on a line. A letter is never cut.
+fn fold(line: Text, var out: List[Text]) {
+    var from = 0
+    while from < line.len {
+        let room = if from == 0 { 75 } else { 74 }
+        var to = if from + room < line.len { from + room } else { line.len }
+        while to < line.len and to > from and line.byte(to) & 192 == 128 { to -= 1 }
+        if to == from { to = if from + room < line.len { from + room } else { line.len } }
+        out.push((if from == 0 { "" } else { " " }) + line.slice(from, to))
+        from = to
+    }
+}
+
+// Every property with this name.
+pub fn Component.all(c: Component, name: Text) -> List[Property] = c.properties.filter(fn(p) = p.name == name)
+// The only property with this name. Two of them are an error, because nobody can say which one counts.
+pub fn Component.one(c: Component, name: Text) -> Property?! {
+    let found = c.all(name)
+    if found.len > 1 { fail "{name} is there twice" }
+    return found.first()
+}
+// The first value of a parameter.
+pub fn Property.param(p: Property, name: Text) -> Text? {
+    for param in p.params { if param.name == name { return param.values.first() } }
+    return Option.None
+}
+
+fn is_name(t: Text) -> Bool {
+    for i in 0..t.len {
+        let b = t.byte(i)
+        if not (b == 45 or (b >= 48 and b <= 57) or (b >= 65 and b <= 90)) { return false }
+    }
+    return t.len > 0
+}
+fn is_clean(t: Text) -> Bool {
+    for i in 0..t.len { if (t.byte(i) < 32 and t.byte(i) != 9) or t.byte(i) == 127 { return false } }
+    return true
+}
+fn capitals(t: Text) -> Text {
+    let large = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    var out: List[Text] = []
+    var from = 0
+    for i in 0..t.len {
+        let b = t.byte(i)
+        if b >= 97 and b <= 122 {
+            out.push(t.slice(from, i))
+            out.push(large.slice(b - 97, b - 96))
+            from = i + 1
+        }
+    }
+    if from == 0 { return t }
+    out.push(t.slice(from, t.len))
+    return out.join("")
+}
+
+// For the tests.
+fn refused(t: Text) -> Bool {
+    let c = parse(t) catch _ { return true }
+    return c.len == 0
+}
+fn why(t: Text) -> Text {
+    let c = parse(t) catch e { return e }
+    return "read {c.len}"
+}
+
+test "a file is read and written back" {
+    let source = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-NEVER-SEEN;X-A=1,\"2;3\";X-B=:what: ever;\\, stays\r\nBEGIN:VEVENT\r\nUID:1@example.org\r\nSUMMARY:Grüße\r\nEND:VEVENT\r\nBEGIN:X-ODD\r\nEND:X-ODD\r\nEND:VCALENDAR\r\n"
+    let c = try parse(source)
+    expect c.len == 1 and c[0].name == "VCALENDAR" and c[0].components.len == 2
+    let odd = c[0].properties[1]
+    expect odd.params.len == 2 and odd.params[0].values == ["1", "2;3"] and odd.params[1].values == [""]
+    expect odd.value == "what: ever;\\, stays"
+    expect (try c[0].text()) == source
+}
+test "small letters, bare line ends and a mark in front" {
+    let c = try parse((try Text.from_bytes([239, 187, 191])) + "begin:vevent\nsummary;language=en:Hello\n\nend:vevent\n")
+    expect c[0].name == "VEVENT" and c[0].properties[0].name == "SUMMARY"
+    expect c[0].properties[0].param("LANGUAGE").otherwise("") == "en" and c[0].properties[0].value == "Hello"
+    expect not c[0].properties[0].param("TZID").is_some()
+}
+test "long lines are cut and joined, never inside a letter" {
+    var words: List[Text] = []
+    for i in 0..60 { words.push("ü€😀{i}") }
+    let c = Component { name: "VEVENT", properties: [Property { name: "SUMMARY", params: [], value: words.join(" ") }], components: [] }
+    let written = try c.text()
+    for line in written.split("\r\n") {
+        expect line.len <= 75
+        expect line == "" or line.byte(if line.byte(0) == 32 { 1 } else { 0 }) & 192 != 128
+    }
+    expect (try parse(written)) == [c]
+    // Another program may cut anywhere, also inside a letter.
+    let bytes = "SUMMARY:€"
+    let cut = "BEGIN:VEVENT\r\n" + bytes.slice(0, 9) + "\r\n " + bytes.slice(9, 10) + "\r\n\t" + bytes.slice(10, 11) + "\r\nEND:VEVENT\r\n"
+    expect (try parse(cut))[0].properties[0].value == "€"
+}
+test "broken files are refused" {
+    for t in ["", "\r\n", "BEGIN:VEVENT", "END:VEVENT", "SUMMARY:x", "BEGIN:A\nEND:B", "BEGIN:A\nBEGIN:B\nEND:A\nEND:B", " BEGIN:A\nEND:A", "BEGIN:A\nno value\nEND:A", "BEGIN:A\n:x\nEND:A", "BEGIN:A\nX;:x\nEND:A", "BEGIN:A\nX;Y:x\nEND:A", "BEGIN:A\nX;=1:x\nEND:A", "BEGIN:A\nX;Y=\"1:x\nEND:A", "BEGIN:A\nX;Y=\"1\"2:x\nEND:A", "BEGIN:A\nX;Y=1\"2\":x\nEND:A", "BEGIN:A\nX Y:x\nEND:A", "BEGIN:A\nX:a\0b\nEND:A", "BEGIN:A\nX:a\rb\nEND:A", "BEGIN:\nEND:", "BEGIN;X=1:A\nEND:A", "BEGIN:A\nEND:A\nX:1"] { expect refused(t) }
+    var deep = ""
+    for i in 0..9 { deep += "BEGIN:A\n" }
+    expect why(deep) == "parts are inside each other too deep"
+    var values = ""
+    for i in 1..1000 { values += "," }
+    expect why("BEGIN:A\nX;Y={values}:1\nEND:A") == "read 1" and why("BEGIN:A\nX;Y={values},:1\nEND:A") == "X has too many parameters"
+}
+test "nothing can be slipped in when writing" {
+    for bad in ["a\r\nATTENDEE:x", "a\nb", "a\0"] {
+        let c = Component { name: "VEVENT", properties: [Property { name: "SUMMARY", params: [], value: bad }], components: [] }
+        expect (c.text() catch _ { "refused" }) == "refused"
+        let q = Property { name: "X", params: [Param { name: "CN", values: [bad] }], value: "" }
+        expect (q.text() catch _ { "refused" }) == "refused"
+    }
+    let quote = Property { name: "X", params: [Param { name: "CN", values: ["a\"b"] }], value: "" }
+    expect (quote.text() catch _ { "refused" }) == "refused"
+    let named = Component { name: "VEVENT", properties: [Property { name: "END", params: [], value: "VEVENT" }], components: [] }
+    expect (named.text() catch _ { "refused" }) == "refused"
+}
+test "one value where only one makes sense" {
+    let c = (try parse("BEGIN:A\nUID:1\nUID:2\nSEQUENCE:3\nEND:A"))[0]
+    expect c.all("UID").len == 2 and (try c.one("SEQUENCE")).is_some() and not (try c.one("DTSTART")).is_some()
+    let twice = c.one("UID") catch _ { Option.None }
+    expect not twice.is_some()
+}

@@ -1,11 +1,13 @@
 # Changelogs
 
-Internal document revision: rev.1. External version: 0.1.0. Last edited: 2026-12-26T17:39:52+00:00.
+Internal document revision: rev.2. External version: 0.1.0. Last edited: 2026-12-26T18:41:17+00:00.
 
 There is no application release yet. These are changes to the source.
 
 ## 2026-12-26
 
+- **Time zones:** the zones that calendar files carry, with skipped and double hours, compared with the IANA database.
+- **iCalendar files:** the outer form is read and written without losing what is unknown.
 - **Documents:** describe what exists today, how it is tested and what is protected. Each changed document now has a revision and the time of its last edit.
 - **Repeating events** ([#3](https://github.com/GoreeCloud/Calendar/pull/3)): RRULE, RDATE and EXDATE in Codi, compared with python-dateutil. Day numbers and days of the week. Each check runs once for a pull request. The competitive objectives moved to the required file name.
 - **Security fix before the merge of #3:** the work limit also counts inside one year or month, so a single rule can't fill the memory.

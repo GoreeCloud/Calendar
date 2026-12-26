@@ -1,10 +1,12 @@
 # Security
 
-Internal document revision: rev.1. External version: 0.1.0. Last edited: 2026-12-26T17:39:52+00:00.
+Internal document revision: rev.2. External version: 0.1.0. Last edited: 2026-12-26T18:41:17+00:00.
 
 ## What is built in today
 
 - **Rules from outside are not trusted.** The recurrence engine refuses what is unknown, repeated, out of range or forbidden.
+- **Files from outside are limited** in size, lines and depth, and broken ones are refused. When a file is written, a value can't break out of its line.
+- **A time zone can't stall the program.** Parts, rules and changes are limited, and only yearly rules are accepted.
 - **No question runs without an end.** Text, results and work are limited. A rule that names every second of a year is refused after about 9 MB of memory, instead of filling 248 MB.
 - **No guessing between clocks.** A whole day, a floating time and a UTC time are never mixed.
 - **The repository:** CI uses pinned actions and a pinned compiler, and may only read. `main` needs a pull request and both checks, also from administrators. Secret scanning and private vulnerability reports are on.
