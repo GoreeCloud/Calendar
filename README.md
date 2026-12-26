@@ -6,7 +6,7 @@ Planned native, open-source, self-hosted calendar, appointment scheduling, avail
 
 **Status: development foundation; no application, release, deployment or usable runtime.**
 
-Initial documentation-only planning baseline is extended by a tested pure core. See [core foundation](docs/CORE%20FOUNDATION.md).
+What exists is a tested core in Codi: dates, free time and repeating events. It has no screens, server or storage yet. See [core foundation](docs/CORE%20FOUNDATION.md).
 
 ## Plans
 - [Architecture](docs/ARCHITECTURE.md)
@@ -16,7 +16,7 @@ Initial documentation-only planning baseline is extended by a tested pure core. 
 - [Data Model](docs/DATA%20MODEL.md)
 - [Security](docs/SECURITY.md)
 - [Privacy](docs/PRIVACY.md)
-- [Competitive Analysis](docs/COMPETITIVE%20ANALYSIS.md)
+- [Competitive Objectives](docs/COMPETITIVE-OBJECTIVES.md)
 - [Upstream Research](docs/UPSTREAM%20RESEARCH.md)
 - [Api Specification](docs/API%20SPECIFICATION.md)
 - [Cli Specification](docs/CLI%20SPECIFICATION.md)

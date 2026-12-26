@@ -19,6 +19,13 @@ jobs:
       - name: Test calendar foundation
         run: |
           C="$RUNNER_TEMP/codi/target/release/codi"
-          "$C" format --check engine/calendar.codi
-          "$C" check engine/calendar.codi
+          for f in calendar recurrence expand; do
+            "$C" format --check "engine/$f.codi"
+            "$C" check "engine/$f.codi"
+          done
           "$C" test engine/calendar.codi --check-memory
+          "$C" test engine/recurrence.codi --check-memory
+      - name: Compare recurrence with the answers of python-dateutil
+        run: |
+          "$RUNNER_TEMP/codi/target/release/codi" build engine/expand.codi -o "$RUNNER_TEMP/expand"
+          python3 tests/recurrence_compare.py check tests/recurrence_answers.txt "$RUNNER_TEMP/expand"

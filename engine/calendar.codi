@@ -1,38 +1,67 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Date-only values are deliberately separate from instants. No implicit timezone.
-struct CivilDate { year: Int, month: Int, day: Int }
-struct Interval { start: Int, end: Int }
-fn leap(y: Int) -> Bool = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
-fn month_days(y: Int, m: Int) -> Int = if m == 2 { if leap(y) { 29 } else { 28 } } else { if m == 4 or m == 6 or m == 9 or m == 11 { 30 } else { 31 } }
-fn date(y: Int, m: Int, d: Int) -> CivilDate! {
+pub struct CivilDate { pub year: Int, pub month: Int, pub day: Int }
+pub struct Interval { pub start: Int, pub end: Int }
+pub fn leap(y: Int) -> Bool = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
+pub fn month_days(y: Int, m: Int) -> Int = if m == 2 { if leap(y) { 29 } else { 28 } } else { if m == 4 or m == 6 or m == 9 or m == 11 { 30 } else { 31 } }
+pub fn date(y: Int, m: Int, d: Int) -> CivilDate! {
     if y < 1 or y > 9999 or m < 1 or m > 12 or d < 1 or d > month_days(y, m) { fail "invalid civil date" }
     return CivilDate { year: y, month: m, day: d }
 }
-fn digits(s: Text) -> Int! {
+pub fn digits(s: Text) -> Int! {
     for i in 0..s.len { if s.byte(i) < 48 or s.byte(i) > 57 { fail "expected ASCII digits" } }
     return s.parse_int()
 }
-fn parse_date(s: Text) -> CivilDate! {
+pub fn parse_date(s: Text) -> CivilDate! {
     if s.len != 8 { fail "expected YYYYMMDD" }
     return date(try digits(s.slice(0, 4)), try digits(s.slice(4, 6)), try digits(s.slice(6, 8)))
 }
-fn date_key(d: CivilDate) -> Int = d.year * 10000 + d.month * 100 + d.day
-fn next_date(d: CivilDate) -> CivilDate! {
+pub fn date_key(d: CivilDate) -> Int = d.year * 10000 + d.month * 100 + d.day
+pub fn next_date(d: CivilDate) -> CivilDate! {
     let v = try date(d.year, d.month, d.day)
     if v.day < month_days(v.year, v.month) { return date(v.year, v.month, v.day + 1) }
     if v.month < 12 { return date(v.year, v.month + 1, 1) }
     return date(v.year + 1, 1, 1)
 }
+// Days are counted from 1970-01-01, which is day 0. These four take any number, so a week may cross the first or last year.
+pub fn year_days(y: Int) -> Int = if leap(y) { 366 } else { 365 }
+pub fn number_of(y: Int, m: Int, d: Int) -> Int {
+    // Counted from March, so that February 29th comes last.
+    let year = if m <= 2 { y - 1 } else { y }
+    let era = down(year, 400)
+    let yoe = year - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+pub fn parts_of(day: Int) -> CivilDate {
+    let z = day + 719468
+    let era = down(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    return CivilDate { year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month: month, day: doy - (153 * mp + 2) / 5 + 1 }
+}
+// 0 for Monday to 6 for Sunday.
+pub fn weekday_of(day: Int) -> Int = day + 3 - down(day + 3, 7) * 7
+pub fn CivilDate.day_number(d: CivilDate) -> Int = number_of(d.year, d.month, d.day)
+pub fn of_day_number(day: Int) -> CivilDate! {
+    let p = parts_of(day)
+    return date(p.year, p.month, p.day)
+}
+// Division that always goes down, also below zero.
+fn down(a: Int, b: Int) -> Int = if a % b < 0 { a / b - 1 } else { a / b }
 // Integer seconds in a single, already-resolved instant timeline. Half-open ranges.
-fn interval(start: Int, end: Int) -> Interval! {
+pub fn interval(start: Int, end: Int) -> Interval! {
     if start >= end { fail "empty or reversed interval" }
     return Interval { start: start, end: end }
 }
-fn overlaps(a: Interval, b: Interval) -> Bool = a.start < b.end and b.start < a.end
+pub fn overlaps(a: Interval, b: Interval) -> Bool = a.start < b.end and b.start < a.end
 fn max(a: Int, b: Int) -> Int = if a > b { a } else { b }
 fn min(a: Int, b: Int) -> Int = if a < b { a } else { b }
 // Fail closed on malformed busy intervals; clip, sort, and merge before finding free ranges.
-fn availability(window: Interval, busy: List[Interval]) -> List[Interval]! {
+pub fn availability(window: Interval, busy: List[Interval]) -> List[Interval]! {
     let w = try interval(window.start, window.end)
     if busy.len > 10000 { fail "too many busy intervals" }
     var clipped: List[Interval] = []
@@ -122,5 +151,21 @@ test "availability agrees with discrete occupancy oracle" {
                 }
             }
         }
+    }
+}
+test "every day from year 1 to 9999 has its own number" {
+    var d = try date(1, 1, 1)
+    var day = d.day_number()
+    expect day == -719162 and weekday_of(day) == 0
+    while d.year < 9999 or d.month < 12 or d.day < 31 {
+        expect d.day_number() == day and parts_of(day) == d
+        d = try next_date(d)
+        day += 1
+    }
+    expect day == 2932896 and d.day_number() == day and weekday_of(day) == 4
+    expect weekday_of((try parse_date("20261226")).day_number()) == 5
+    for outside in [-719163, 2932897] {
+        let result = of_day_number(outside) catch _ { CivilDate { year: 0, month: 0, day: 0 } }
+        expect result.year == 0
     }
 }
