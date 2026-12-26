@@ -87,7 +87,7 @@ pub fn parse_rule(source: Text) -> Rule! {
             "BYMONTHDAY" => r.month_days = try from_both_ends(value, 31),
             "BYYEARDAY" => r.year_days = try from_both_ends(value, 366),
             "BYWEEKNO" => r.weeks = try from_both_ends(value, 53),
-            "BYMONTH" => r.months = try numbers(value, 1, 12),
+            "BYMONTH" => r.months = in_order(try numbers(value, 1, 12)),
             "BYSETPOS" => r.positions = try from_both_ends(value, 366),
             "WKST" => r.week_start = try weekday(value),
             _ => fail "{name} is not a part this version knows"
@@ -147,7 +147,8 @@ fn weekdays(t: Text) -> List[Weekday]! {
     for part in t.split(",") {
         if part.len < 2 { fail "expected a day such as MO or -1FR" }
         let count = part.slice(0, part.len - 2)
-        out.push(Weekday { day: try weekday(part.slice(part.len - 2, part.len)), nth: if count == "" { 0 } else { try signed(count, 53) } })
+        let one = Weekday { day: try weekday(part.slice(part.len - 2, part.len)), nth: if count == "" { 0 } else { try signed(count, 53) } }
+        if not out.contains(one) { out.push(one) }
     }
     return out
 }
@@ -171,7 +172,7 @@ fn numbers(t: Text, least: Int, most: Int) -> List[Int]! {
 fn from_both_ends(t: Text, most: Int) -> List[Int]! {
     var out: List[Int] = []
     for part in t.split(",") { out.push(try signed(part, most)) }
-    return out
+    return in_order(out)
 }
 // Sorted, and each value once.
 fn in_order(l: List[Int]) -> List[Int] {
@@ -323,16 +324,21 @@ fn one_turn(r: Rule, start: Int, turn: Int) -> Turn {
         _ => return short_turn(r, start, turn)
     }
 }
+// What looking at one day costs: more when the rule has long lists.
+fn cost(r: Rule) -> Int = 1 + (r.days.len + r.month_days.len + r.year_days.len + r.weeks.len) / 16
 fn over(turn: Int) -> Turn = Turn { begin: OVER, found: [], work: 1, next: turn + 1 }
 fn days_turn(r: Rule, first: Int, days: Int, turn: Int) -> Turn {
     if first > LAST_DAY { return over(turn) }
+    let times = r.hours.len * r.minutes.len * r.seconds.len
     var found: List[Int] = []
     for day in first..(first + days) {
+        // One year with every second of it would be 31 million starts. `expand` turns this into an error.
+        if found.len + times > MOST_WORK { return Turn { begin: first * DAY, found: [], work: MOST_WORK + 1, next: turn + 1 } }
         if day >= FIRST_DAY and day <= LAST_DAY and wanted(r, day) {
             for h in r.hours { for m in r.minutes { for s in r.seconds { found.push(day * DAY + h * 3600 + m * 60 + s) } } }
         }
     }
-    return Turn { begin: first * DAY, found: picked(r, found), work: days + found.len, next: turn + 1 }
+    return Turn { begin: first * DAY, found: picked(r, found), work: days * cost(r) + found.len, next: turn + 1 }
 }
 // Hours, minutes and seconds. What a day, hour or minute rules out is skipped as a whole.
 fn short_turn(r: Rule, start: Int, turn: Int) -> Turn {
@@ -350,7 +356,7 @@ fn short_turn(r: Rule, start: Int, turn: Int) -> Turn {
     }
     if ready > at {
         let step = r.interval * u
-        return Turn { begin: at, found: [], work: 1, next: (ready - base + step - 1) / step }
+        return Turn { begin: at, found: [], work: cost(r), next: (ready - base + step - 1) / step }
     }
     var found: List[Int] = []
     match r.every {
@@ -358,14 +364,17 @@ fn short_turn(r: Rule, start: Int, turn: Int) -> Turn {
         Minute => { for s in r.seconds { found.push(at + s) } },
         _ => { if r.seconds.len == 0 or r.seconds.contains(left % 60) { found.push(at) } }
     }
-    return Turn { begin: at, found: picked(r, found), work: 1 + found.len, next: turn + 1 }
+    return Turn { begin: at, found: picked(r, found), work: cost(r) + found.len, next: turn + 1 }
 }
 // BYSETPOS: only the first, the last and so on of one turn.
 fn picked(r: Rule, found: List[Int]) -> List[Int] {
     if r.positions.len == 0 { return found }
     var out: List[Int] = []
-    for i in 0..found.len { if r.positions.contains(i + 1) or r.positions.contains(i - found.len) { out.push(found[i]) } }
-    return out
+    for p in r.positions {
+        let i = if p > 0 { p - 1 } else { found.len + p }
+        if i >= 0 and i < found.len { out.push(found[i]) }
+    }
+    return in_order(out)
 }
 // Whether a day passes every BY part that is about days.
 fn wanted(r: Rule, day: Int) -> Bool {
@@ -403,6 +412,11 @@ fn shown(start: Text, rule: Text, from: Text, to: Text) -> Text! {
     for at in try expand(try parse_rule(rule), s, (try parse_moment(from)).at, (try parse_moment(to)).at, 1000) { out.push(try (Moment { at: at, clock: s.clock }).text()) }
     return out.join(" ")
 }
+fn up_to(from: Int, to: Int) -> Text {
+    var out: List[Text] = []
+    for i in from..to { out.push("{i}") }
+    return out.join(",")
+}
 fn refused(rule: Text) -> Bool {
     let r = parse_rule(rule) catch _ { return true }
     return r.interval < 0
@@ -423,6 +437,8 @@ test "the plain rules" {
     expect (try shown("20260101T090000", "FREQ=WEEKLY;UNTIL=20260115T090000", "20260101", "20270101")) == "20260101T090000 20260108T090000 20260115T090000"
     expect (try shown("20260131", "FREQ=MONTHLY", "20260101", "20260801")) == "20260131 20260331 20260531 20260731"
     expect (try shown("20240229", "FREQ=YEARLY", "20240101", "20330101")) == "20240229 20280229 20320229"
+    // A value that is there twice counts once, and positions that meet do too.
+    expect (try shown("20260101", "FREQ=MONTHLY;BYDAY=TH,TH,1TH;BYSETPOS=1,1,-5,-1", "20260101", "20260301")) == "20260101 20260129 20260205 20260226"
 }
 test "rules from RFC 5545" {
     // Every other week on Tuesday and Sunday: the first day of the week changes the answer.
@@ -500,6 +516,12 @@ test "a rule can never run without an end" {
     let end = (try parse_moment("99991231T235959")).at + 1
     let busy = expand(try parse_rule("FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=30"), start, start.at, end, 10) catch e { if e == "this rule takes too much work" { [] } else { [1] } }
     expect busy.len == 0
+    // One turn alone can be too much, and long lists do not make it slow.
+    let all_day = "BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR={up_to(0, 24)};BYMINUTE={up_to(0, 60)};BYSECOND={up_to(0, 60)}"
+    for every in ["YEARLY", "MONTHLY"] { expect why("20260101T000000", "FREQ={every};{all_day}") == "this rule takes too much work" }
+    let slow = try parse_rule("FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=30,{up_to(1, 32)};BYYEARDAY={up_to(100, 367)}")
+    let stopped = expand(slow, start, start.at, end, 10) catch e { if e == "this rule takes too much work" { [] } else { [1] } }
+    expect stopped.len == 0
     // The last days there are, and a step that goes far beyond them. 9999-12-31 is a Friday.
     let last = try parse_moment("99991230")
     for rule in ["FREQ=DAILY", "FREQ=WEEKLY;BYDAY=TH,FR", "FREQ=MONTHLY;BYMONTHDAY=30,31", "FREQ=YEARLY;BYYEARDAY=-1,-2"] { expect (try expand(try parse_rule(rule), last, last.at, last.at + 999 * DAY, 9)).len == 2 }
