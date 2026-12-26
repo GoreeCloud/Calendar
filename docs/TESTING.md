@@ -1,11 +1,12 @@
 # Testing and release requirements
 
-Internal document revision: rev.1. External version: 0.1.0. Last edited: 2026-12-26T17:39:52+00:00.
+Internal document revision: rev.2. External version: 0.1.0. Last edited: 2026-12-26T18:41:17+00:00.
 
 ## What is tested today
 
-- **20 test groups** in `engine/calendar.codi` and `engine/recurrence.codi`. They also check that all memory is released.
+- **32 test groups** in the four modules of `engine/`. They also check that all memory is released.
 - **1,000 random rules** compared with a reference in Python. `tests/recurrence_compare.py` makes the rules, and `tests/recurrence_answers.txt` holds the answers, so CI needs no extra package.
+- **2,419 questions about time zones** compared with Python's zoneinfo, which reads the IANA database. `tests/zones_compare.py` makes them for 18 places, 7 of them also written as rules and asked about until 2100. `tests/zones_answers.txt` holds the answers. On December 26, 2026, all 597 zones of the database were compared once, and 15,814 of 15,814 answers agreed.
 - **The documents:** links work, and the six required files are there.
 
 The reference uses python-dateutil 2.8.2. Rules within a day are also worked out one step at a time by a second method, and both must agree. The top of the script explains where Calendar differs from dateutil on purpose, and two faults found in dateutil. For weeks that do not begin on Monday, only the project's own Python code checks the week number.
@@ -15,12 +16,16 @@ Both checks, `core` and `docs`, are required on `main`. To run them, with `codi`
 ```bash
 codi test engine/calendar.codi --check-memory
 codi test engine/recurrence.codi --check-memory
+codi test engine/ical.codi --check-memory
+codi test engine/zone.codi --check-memory
 codi build engine/expand.codi -o expand
 python3 tests/recurrence_compare.py check tests/recurrence_answers.txt ./expand
+codi build engine/zones.codi -o zones
+python3 tests/zones_compare.py check tests/zones_answers.txt ./zones
 python3 tests/check_docs.py
 ```
 
-Not tested yet: everything that is not built, such as time zones, storage, sync, booking, screens and other platforms.
+Not tested yet: everything that is not built, such as storage, sync, booking, screens and other platforms.
 
 ## What a release needs
 

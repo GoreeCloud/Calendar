@@ -1,14 +1,13 @@
 # Planned features
 
-Internal document revision: rev.1. External version: 0.1.0. Last edited: 2026-12-26T17:39:52+00:00.
+Internal document revision: rev.2. External version: 0.1.0. Last edited: 2026-12-26T18:41:17+00:00.
 
 ## Next in the core
 
-1. **Time zones** that calendar files carry (VTIMEZONE). Accepted when hours that are skipped or happen twice are handled by a clear rule, and an unknown zone is refused.
-2. **Reading and writing iCalendar events.** Accepted when an event comes back the same, also with parts that Calendar does not know.
-3. **A changed single occurrence** (RECURRENCE-ID). Accepted when moving, changing or removing one day leaves the rest of the series alone.
+1. **Events in iCalendar files:** their start, end, text and rule. Accepted when an event comes back the same, also with parts that Calendar does not know, and a zone that is missing from the file is named, not guessed.
+2. **A changed single occurrence** (RECURRENCE-ID). Accepted when moving, changing or removing one day leaves the rest of the series alone.
 
-Named time zones wait for [Codi #45](https://github.com/GoreeCloud/codi/issues/45). The dates and rules beneath repeating events are built: see [Implemented features](IMPLEMENTED%20FEATURES.md). Editing them on a screen is not.
+Zones that are known only by name wait for [Codi #45](https://github.com/GoreeCloud/codi/issues/45). Dates, rules, time zones and the outer form of files are built: see [Implemented features](IMPLEMENTED%20FEATURES.md). Editing them on a screen is not.
 
 ## The whole product
 

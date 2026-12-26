@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Time zones as an iCalendar file carries them (VTIMEZONE, RFC 5545 section 3.6.5).
+//
+// A zone says when the clocks change and by how much. This file turns the time on a wall clock into a moment in UTC and
+// back, and never takes the zone of the computer. Moments are seconds since 1970-01-01T00:00:00 in UTC. Times on the
+// wall are counted the same way, on that wall's own clock.
+use ical
+use recurrence
+
+pub struct Zone { pub id: Text, parts: List[Part] }
+// One STANDARD or DAYLIGHT part: from its starts on, the clock is `after` seconds ahead of UTC. The starts are told on
+// the clock that was right until then, which is `before` seconds ahead.
+struct Part { start: Int, before: Int, after: Int, rule: recurrence.Rule?, last: Int, extra: List[Int] }
+
+const DAY = 86400
+const MOST_PARTS = 2000
+// A zone comes from outside too. Real ones have a few rules, and each of them changes the clock every year.
+const MOST_RULES = 60
+const MOST_BACK = 36600
+const MOST_STARTS = 10000
+const FAR = 999999999999
+
+pub fn read(c: ical.Component) -> Zone! {
+    if c.name != "VTIMEZONE" { fail "this is not a time zone" }
+    let id = (try (try c.one("TZID")).or_fail("a time zone needs a TZID")).value
+    if id == "" or id.len > 255 { fail "a time zone needs a TZID" }
+    var parts: List[Part] = []
+    var starts = 0
+    var rules = 0
+    for inner in c.components {
+        if inner.name == "STANDARD" or inner.name == "DAYLIGHT" {
+            let p = try read_part(inner)
+            starts += p.extra.len + 1
+            if p.rule.is_some() { rules += 1 }
+            if parts.len >= MOST_PARTS or rules > MOST_RULES or starts > MOST_STARTS { fail "this time zone is too large" }
+            parts.push(p)
+        }
+    }
+    if parts.len == 0 { fail "a time zone needs a STANDARD or DAYLIGHT part" }
+    return Zone { id: id, parts: parts }
+}
+fn read_part(c: ical.Component) -> Part! {
+    let start = try on_the_wall((try (try c.one("DTSTART")).or_fail("a part of a time zone needs DTSTART")).value)
+    let before = try offset((try (try c.one("TZOFFSETFROM")).or_fail("a part of a time zone needs TZOFFSETFROM")).value)
+    let after = try offset((try (try c.one("TZOFFSETTO")).or_fail("a part of a time zone needs TZOFFSETTO")).value)
+    var extra: List[Int] = []
+    for p in c.all("RDATE") { for t in p.value.split(",") { extra.push(try on_the_wall(t)) } }
+    if c.all("EXDATE").len > 0 { fail "a time zone can not have exceptions" }
+    var last = FAR
+    var rule: recurrence.Rule? = Option.None
+    match try c.one("RRULE") {
+        Some(p) => {
+            var r = try recurrence.parse_rule(p.value)
+            if r.every() != recurrence.Every.Year { fail "the clocks of a time zone change by yearly rules" }
+            match r.until() {
+                Some(u) => {
+                    if u.clock != recurrence.Clock.Utc { fail "UNTIL in a time zone has to be in UTC" }
+                    last = u.at + before
+                    r = try r.ending(recurrence.Moment { at: last, clock: recurrence.Clock.Floating })
+                },
+                None => {}
+            }
+            rule = Option.Some(r)
+        },
+        None => {}
+    }
+    return Part { start: start, before: before, after: after, rule: rule, last: last, extra: extra }
+}
+fn on_the_wall(t: Text) -> Int! {
+    let m = try recurrence.parse_moment(t)
+    if m.clock != recurrence.Clock.Floating { fail "a time zone tells its changes in local time" }
+    return m.at
+}
+// Reads `-0600`, `+0545` or `+001730` as seconds.
+pub fn offset(t: Text) -> Int! {
+    let ok = (t.len == 5 or t.len == 7) and (t.starts_with("+") or t.starts_with("-"))
+    if not ok { fail "expected a distance from UTC such as -0600" }
+    for i in 1..t.len { if t.byte(i) < 48 or t.byte(i) > 57 { fail "expected a distance from UTC such as -0600" } }
+    let hours = try t.slice(1, 3).parse_int()
+    let minutes = try t.slice(3, 5).parse_int()
+    let seconds = if t.len == 7 { try t.slice(5, 7).parse_int() } else { 0 }
+    let all = hours * 3600 + minutes * 60 + seconds
+    if hours > 23 or minutes > 59 or seconds > 59 or (all == 0 and t.starts_with("-")) { fail "this distance from UTC does not exist" }
+    return if t.starts_with("-") { -all } else { all }
+}
+
+// The part's last start up to a time on the wall.
+fn latest(p: Part, wall: Int) -> Int?! {
+    if p.start > wall and not p.extra.any(fn(at) = at <= wall) { return Option.None }
+    var best = if p.start <= wall { p.start } else { -FAR }
+    for at in p.extra { if at <= wall and at > best { best = at } }
+    match p.rule {
+        Some(r) => {
+            // Looks back in ever larger steps. A rule that found nothing for a hundred years is no rule for a clock.
+            var to = (if p.last < wall { p.last } else { wall }) + 1
+            let oldest = to - MOST_BACK * DAY
+            var width = if r.has_count() { to - p.start } else { 400 * DAY }
+            while to > p.start and to > best {
+                if to < oldest { fail "this time zone has a rule that never comes" }
+                let from = if to - width > p.start { to - width } else { p.start }
+                let found = try recurrence.expand(r, floating(p.start), from, to, MOST_STARTS)
+                if found.len > 0 {
+                    if found[found.len - 1] > best { best = found[found.len - 1] }
+                    return Option.Some(best)
+                }
+                to = from
+                width *= 4
+            }
+        },
+        None => {}
+    }
+    return Option.Some(best)
+}
+fn floating(at: Int) -> recurrence.Moment = recurrence.Moment { at: at, clock: recurrence.Clock.Floating }
+
+// How many seconds the clock on the wall is ahead of UTC at a moment.
+//
+// Before the first change that the zone tells, the clock that was right until then counts. RFC 5545 leaves that open.
+pub fn Zone.ahead(z: Zone, at: Int) -> Int! {
+    var best = -FAR
+    var ahead = 0
+    var first = FAR
+    var early = 0
+    for p in z.parts {
+        let start = p.extra.fold(p.start, fn(a, b) = if b < a { b } else { a }) - p.before
+        if start < first {
+            first = start
+            early = p.before
+        }
+        match try latest(p, at + p.before) {
+            Some(wall) => {
+                if wall - p.before >= best {
+                    best = wall - p.before
+                    ahead = p.after
+                }
+            },
+            None => {}
+        }
+    }
+    return if best == -FAR { early } else { ahead }
+}
+
+struct Change { at: Int, after: Int }
+// What the clock does in a stretch of time: how it begins, and every change.
+pub struct Span { from: Int, to: Int, first: Int, changes: List[Change] }
+
+// Everything between two moments in UTC. Use it when many times have to be worked out.
+pub fn Zone.span(z: Zone, from: Int, to: Int) -> Span! {
+    if from >= to { fail "the time to look at is empty" }
+    var changes: List[Change] = []
+    for p in z.parts {
+        let begin = from + p.before + 1
+        let end = to + p.before + 1
+        var walls = p.extra.filter(fn(at) = at >= begin and at < end)
+        match p.rule {
+            Some(r) => { for at in try recurrence.expand(r, floating(p.start), begin, end, MOST_STARTS) { walls.push(at) } },
+            None => { if p.start >= begin and p.start < end { walls.push(p.start) } }
+        }
+        for at in walls { changes.push(Change { at: at - p.before, after: p.after }) }
+        if changes.len > MOST_STARTS { fail "the clocks change too often in this time" }
+    }
+    return Span { from: from, to: to, first: try z.ahead(from), changes: changes.sorted_by(fn(a, b) = a.at < b.at) }
+}
+
+// How many seconds the wall is ahead of UTC at a moment in this stretch.
+pub fn Span.ahead(s: Span, at: Int) -> Int {
+    var ahead = s.first
+    for c in s.changes { if c.at <= at { ahead = c.after } }
+    return ahead
+}
+
+pub enum Meaning { Exact, Skipped, Twice }
+// The moment that a time on the wall means. `later` is the second moment when the time happens twice, and else the same.
+pub struct Answer { pub at: Int, pub ahead: Int, pub meaning: Meaning, pub later: Int }
+
+// RFC 5545, section 3.3.5: a time that happens twice means the first one. A time that is skipped is read with the clock
+// from before the change, so 2:30 in an hour that is missing becomes 3:30.
+pub fn Span.answer(s: Span, wall: Int) -> Answer! {
+    var found: List[Answer] = []
+    var ahead = s.first
+    var begin = s.from
+    var skipped: Answer? = Option.None
+    for i in 0..(s.changes.len + 1) {
+        let end = if i < s.changes.len { s.changes[i].at } else { s.to }
+        let at = wall - ahead
+        if at >= begin and at < end { found.push(Answer { at: at, ahead: ahead, meaning: Meaning.Exact, later: at }) }
+        if i < s.changes.len {
+            let after = s.changes[i].after
+            if at >= end and wall - after < end and not skipped.is_some() { skipped = Option.Some(Answer { at: at, ahead: after, meaning: Meaning.Skipped, later: at }) }
+            ahead = after
+            begin = end
+        }
+    }
+    if found.len == 1 { return found[0] }
+    if found.len > 1 { return Answer { at: found[0].at, ahead: found[0].ahead, meaning: Meaning.Twice, later: found[found.len - 1].at } }
+    return try skipped.or_fail("this time is outside of what was asked for")
+}
+pub fn Zone.answer(z: Zone, wall: Int) -> Answer! = try (try z.span(wall - 3 * DAY, wall + 3 * DAY)).answer(wall)
+
+// One start of an event: the moment, and what the clock on the wall was meant to show.
+pub struct Start { pub at: Int, pub wall: Int, pub meaning: Meaning }
+
+// All starts of an event in this zone, between two moments in UTC and in order.
+//
+// The rule runs on the wall clock, so an event at 9:00 stays at 9:00 when the clocks change. UNTIL has to be in UTC, as
+// RFC 5545 asks. An extra date or an exception can be on the wall or in UTC. A start in an hour that is skipped is
+// moved, not dropped, so that a reminder still comes.
+pub fn Zone.occurrences(z: Zone, rule: recurrence.Rule?, start: recurrence.Moment, extra: List[recurrence.Moment], except: List[recurrence.Moment], from: Int, to: Int, most: Int) -> List[Start]! {
+    if start.clock != recurrence.Clock.Floating { fail "the start has to be on the wall clock" }
+    if from >= to { fail "the time to look at is empty" }
+    if most < 1 or most > MOST_STARTS { fail "ask for 1 to {MOST_STARTS} starts" }
+    if extra.len > MOST_STARTS or except.len > MOST_STARTS { fail "too many extra dates or exceptions" }
+    var own = rule
+    match rule {
+        Some(r) => match r.until() {
+            Some(u) => {
+                if u.clock != recurrence.Clock.Utc { fail "UNTIL has to be in UTC when the event has a time zone" }
+                own = Option.Some(try r.ending(floating(u.at + try z.ahead(u.at))))
+            },
+            None => {}
+        },
+        None => {}
+    }
+    // The clock on the wall is less than a day away from UTC.
+    let clock = try z.span(from - 5 * DAY, to + 5 * DAY)
+    var all: List[Start] = []
+    for wall in try recurrence.occurrences(own, start, [], [], from - 2 * DAY, to + 2 * DAY, MOST_STARTS) {
+        let a = try clock.answer(wall)
+        all.push(Start { at: a.at, wall: wall, meaning: a.meaning })
+    }
+    for m in extra {
+        if m.at >= from - 2 * DAY and m.at < to + 2 * DAY {
+            match m.clock {
+                Floating => {
+                    let a = try clock.answer(m.at)
+                    all.push(Start { at: a.at, wall: m.at, meaning: a.meaning })
+                },
+                Utc => all.push(Start { at: m.at, wall: m.at + clock.ahead(m.at), meaning: Meaning.Exact }),
+                Day => fail "a whole day does not go with a start that has a time"
+            }
+        }
+    }
+    var gone: Set[Int] = Set.new()
+    for m in except {
+        if m.at >= from - 2 * DAY and m.at < to + 2 * DAY {
+            match m.clock {
+                Floating => { gone.add((try clock.answer(m.at)).at) },
+                Utc => { gone.add(m.at) },
+                Day => fail "a whole day does not go with a start that has a time"
+            }
+        }
+    }
+    var out: List[Start] = []
+    for s in all.sorted_by(fn(a, b) = a.at < b.at) {
+        if s.at >= from and s.at < to and not gone.has(s.at) and (out.len == 0 or out[out.len - 1].at != s.at) {
+            if out.len >= most { fail "there are more than {most} starts" }
+            out.push(s)
+        }
+    }
+    return out
+}
+
+// For the tests: Chicago since 2007, and Lord Howe Island, where the clock moves by half an hour.
+const CHICAGO = "BEGIN:VTIMEZONE\nTZID:America/Chicago\nBEGIN:DAYLIGHT\nDTSTART:20070311T020000\nTZOFFSETFROM:-0600\nTZOFFSETTO:-0500\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\nEND:DAYLIGHT\nBEGIN:STANDARD\nDTSTART:20071104T020000\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0600\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\nEND:STANDARD\nEND:VTIMEZONE\n"
+const LORD_HOWE = "BEGIN:VTIMEZONE\nTZID:Australia/Lord_Howe\nBEGIN:STANDARD\nDTSTART:20080406T020000\nTZOFFSETFROM:+1100\nTZOFFSETTO:+1030\nRRULE:FREQ=YEARLY;BYMONTH=4;BYDAY=1SU\nEND:STANDARD\nBEGIN:DAYLIGHT\nDTSTART:20081005T020000\nTZOFFSETFROM:+1030\nTZOFFSETTO:+1100\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=1SU\nEND:DAYLIGHT\nEND:VTIMEZONE\n"
+fn zone_of(t: Text) -> Zone! = try read((try ical.parse(t))[0])
+fn at(t: Text) -> Int! = (try recurrence.parse_moment(t)).at
+fn utc(n: Int) -> Text! = try (recurrence.Moment { at: n, clock: recurrence.Clock.Utc }).text()
+fn shown(z: Zone, wall: Text) -> Text! {
+    let a = try z.answer(try at(wall))
+    let word = match a.meaning { Exact => "exact", Skipped => "skipped", Twice => "twice" }
+    return "{word} {try utc(a.at)} {try utc(a.later)}"
+}
+fn why_not(t: Text) -> Text {
+    let z = zone_of(t) catch e { return e }
+    return "read {z.id}"
+}
+
+test "times in Chicago" {
+    let z = try zone_of(CHICAGO)
+    expect z.id == "America/Chicago"
+    expect (try shown(z, "20261226T123100")) == "exact 20261226T183100Z 20261226T183100Z"
+    expect (try shown(z, "20260704T120000")) == "exact 20260704T170000Z 20260704T170000Z"
+    // On 2026-03-08 the clock goes from 2:00 to 3:00.
+    expect (try shown(z, "20260308T015959")) == "exact 20260308T075959Z 20260308T075959Z"
+    expect (try shown(z, "20260308T020000")) == "skipped 20260308T080000Z 20260308T080000Z"
+    expect (try shown(z, "20260308T023000")) == "skipped 20260308T083000Z 20260308T083000Z"
+    expect (try shown(z, "20260308T030000")) == "exact 20260308T080000Z 20260308T080000Z"
+    // On 2026-11-01 the hour from 1:00 to 2:00 happens twice.
+    expect (try shown(z, "20261101T005959")) == "exact 20261101T055959Z 20261101T055959Z"
+    expect (try shown(z, "20261101T010000")) == "twice 20261101T060000Z 20261101T070000Z"
+    expect (try shown(z, "20261101T015959")) == "twice 20261101T065959Z 20261101T075959Z"
+    expect (try shown(z, "20261101T020000")) == "exact 20261101T080000Z 20261101T080000Z"
+    // Far away, and before the zone begins.
+    expect (try z.ahead(try at("22000701T000000Z"))) == -18000 and (try z.ahead(try at("22000101T000000Z"))) == -21600
+    expect (try z.ahead(try at("19990701T000000Z"))) == -21600
+    // The change itself belongs to the new clock.
+    expect (try z.ahead(try at("20260308T075959Z"))) == -21600 and (try z.ahead(try at("20260308T080000Z"))) == -18000
+}
+test "a change of half an hour" {
+    let z = try zone_of(LORD_HOWE)
+    expect (try shown(z, "20261004T021500")) == "skipped 20261003T154500Z 20261003T154500Z"
+    expect (try shown(z, "20260405T014500")) == "twice 20260404T144500Z 20260404T151500Z"
+}
+test "a weekly event keeps its hour" {
+    let z = try zone_of(CHICAGO)
+    let start = try recurrence.parse_moment("20260301T090000")
+    let rule = Option.Some(try recurrence.parse_rule("FREQ=WEEKLY;UNTIL=20260322T140000Z"))
+    let list = try z.occurrences(rule, start, [try recurrence.parse_moment("20260304T120000Z")], [try recurrence.parse_moment("20260315T090000")], try at("20260101T000000Z"), try at("20270101T000000Z"), 100)
+    var shown_list: List[Text] = []
+    for s in list { shown_list.push(try utc(s.at)) }
+    expect shown_list == ["20260301T150000Z", "20260304T120000Z", "20260308T140000Z", "20260322T140000Z"]
+    expect list[1].wall == try at("20260304T060000")
+}
+test "a daily event in the missing and in the double hour" {
+    let z = try zone_of(CHICAGO)
+    let rule = Option.Some(try recurrence.parse_rule("FREQ=DAILY"))
+    let spring = try z.occurrences(rule, try recurrence.parse_moment("20260307T023000"), [], [], try at("20260307T000000Z"), try at("20260310T000000Z"), 9)
+    expect spring.len == 3 and spring[1].meaning == Meaning.Skipped and (try utc(spring[1].at)) == "20260308T083000Z" and (try utc(spring[2].at)) == "20260309T073000Z"
+    let autumn = try z.occurrences(rule, try recurrence.parse_moment("20261031T013000"), [], [], try at("20261031T000000Z"), try at("20261103T000000Z"), 9)
+    expect autumn.len == 3 and autumn[1].meaning == Meaning.Twice and (try utc(autumn[1].at)) == "20261101T063000Z"
+}
+test "a zone that ends its rules, and one with single dates" {
+    let old = "BEGIN:VTIMEZONE\nTZID:Test\nX-ODD:1\nBEGIN:DAYLIGHT\nDTSTART:19870405T020000\nTZOFFSETFROM:-0600\nTZOFFSETTO:-0500\nRRULE:FREQ=YEARLY;BYMONTH=4;BYDAY=1SU;UNTIL=20060402T080000Z\nTZNAME:CDT\nEND:DAYLIGHT\nBEGIN:STANDARD\nDTSTART:19671029T020000\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0600\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;UNTIL=20061029T070000Z\nEND:STANDARD\nEND:VTIMEZONE"
+    let z = try zone_of(old)
+    expect (try z.ahead(try at("20060402T075959Z"))) == -21600 and (try z.ahead(try at("20060402T080000Z"))) == -18000
+    expect (try z.ahead(try at("20061029T070000Z"))) == -21600 and (try z.ahead(try at("20500701T000000Z"))) == -21600
+    // Samoa left out December 30th, 2011.
+    let samoa = "BEGIN:VTIMEZONE\nTZID:Pacific/Apia\nBEGIN:STANDARD\nDTSTART:20111230T000000\nTZOFFSETFROM:-1000\nTZOFFSETTO:+1400\nEND:STANDARD\nBEGIN:STANDARD\nDTSTART:20120401T040000\nRDATE:20130407T040000,20140406T040000\nTZOFFSETFROM:+1400\nTZOFFSETTO:+1300\nEND:STANDARD\nBEGIN:DAYLIGHT\nDTSTART:20120930T030000\nRDATE:20130929T030000\nTZOFFSETFROM:+1300\nTZOFFSETTO:+1400\nEND:DAYLIGHT\nEND:VTIMEZONE"
+    let s = try zone_of(samoa)
+    expect (try shown(s, "20111230T120000")) == "skipped 20111230T220000Z 20111230T220000Z"
+    expect (try shown(s, "20111229T235959")) == "exact 20111230T095959Z 20111230T095959Z"
+    expect (try shown(s, "20130407T033000")) == "twice 20130406T133000Z 20130406T143000Z"
+    expect (try s.ahead(try at("20130101T000000Z"))) == 50400 and (try s.ahead(try at("20200101T000000Z"))) == 46800
+}
+test "zones that are refused" {
+    let good = "BEGIN:VTIMEZONE\nTZID:Test\nBEGIN:STANDARD\nDTSTART:20000101T000000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0000\nEND:STANDARD\nEND:VTIMEZONE"
+    expect why_not(good) == "read Test"
+    for change in [["TZID:Test\n", ""], ["TZID:Test", "TZID:"], ["TZID:Test", "TZID:Test\nTZID:Two"], ["DTSTART:20000101T000000\n", ""], ["DTSTART:20000101T000000", "DTSTART:20000101T000000Z"], ["DTSTART:20000101T000000", "DTSTART:20000101"], ["TZOFFSETFROM:+0100\n", ""], ["+0000", "-0000"], ["+0000", "0000"], ["+0000", "+2400"], ["+0000", "+0060"], ["+0000", "+00"], ["+0000", "+0a00"], ["TZOFFSETTO:+0000", "TZOFFSETTO:+0000\nRRULE:FREQ=OFTEN"], ["TZOFFSETTO:+0000", "TZOFFSETTO:+0000\nRRULE:FREQ=SECONDLY"], ["TZOFFSETTO:+0000", "TZOFFSETTO:+0000\nRRULE:FREQ=MONTHLY"], ["TZOFFSETTO:+0000", "TZOFFSETTO:+0000\nRRULE:FREQ=YEARLY;UNTIL=20100101T000000"], ["TZOFFSETTO:+0000", "TZOFFSETTO:+0000\nRRULE:FREQ=YEARLY\nRRULE:FREQ=DAILY"], ["TZOFFSETTO:+0000", "TZOFFSETTO:+0000\nRDATE:20010101"], ["TZOFFSETTO:+0000", "TZOFFSETTO:+0000\nEXDATE:20010101T000000"], ["STANDARD", "OTHER"], ["VTIMEZONE", "VEVENT"]] {
+        expect not why_not(good.split(change[0]).join(change[1])).starts_with("read")
+    }
+    // A rule for February 30th never comes. It is stopped by the limit, not by patience.
+    let never = good.split("TZOFFSETTO:+0000").join("TZOFFSETTO:+0000\nRRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30").split("20000101").join("00020101")
+    let mad = try zone_of(never)
+    expect (mad.ahead(try at("20260101T000000Z")) catch _ { 7 }) == 7
+    let part = never.slice(never.find("BEGIN:STANDARD"), never.find("END:VTIMEZONE"))
+    var parts: List[Text] = []
+    for i in 0..60 { parts.push(part) }
+    let most = "BEGIN:VTIMEZONE\nTZID:Test\n" + parts.join("") + "END:VTIMEZONE"
+    expect why_not(most) == "read Test" and why_not(most.split("END:VTIMEZONE").join(part + "END:VTIMEZONE")) == "this time zone is too large"
+    // Five changes and no more: a hundred and fifty years later, the last one still counts.
+    let five = try zone_of(good.split("TZOFFSETTO:+0000").join("TZOFFSETTO:+0000\nRRULE:FREQ=YEARLY;COUNT=5"))
+    expect (try five.ahead(try at("21500101T000000Z"))) == 0 and (try five.ahead(try at("19991231T225959Z"))) == 3600
+}
