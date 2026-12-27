@@ -1,10 +1,10 @@
 # Architecture
 
-Internal document revision: rev.2. External version: 0.1.0. Last edited: 2026-12-26T18:41:17+00:00.
+Internal document revision: rev.3. External version: 0.1.0. Last edited: 2026-12-27T14:30:17+00:00.
 
 ## What exists
 
-Four Codi modules in `engine/`: `calendar.codi` for dates and free time, `recurrence.codi` for repeating events, `ical.codi` for the outer form of iCalendar files, and `zone.codi` for time zones, which uses the last two. `expand.codi` and `zones.codi` are programs for the tests. The modules keep no state, open no files and use no network. No fallback language was needed for them.
+Five Codi modules in `engine/`: `calendar.codi` for dates and free time, `recurrence.codi` for repeating events, `ical.codi` for the outer form of iCalendar files, `zone.codi` for time zones, and `event.codi` for events, which uses the last three. `expand.codi`, `zones.codi` and `events.codi` are programs for the tests. The modules keep no state, open no files and use no network. No fallback language was needed for them.
 
 **Engines:** no third-party engine is imported, so no engine needs a decision about rewriting it in Codi yet.
 

@@ -193,7 +193,9 @@ fn is_clean(t: Text) -> Bool {
     for i in 0..t.len { if (t.byte(i) < 32 and t.byte(i) != 9) or t.byte(i) == 127 { return false } }
     return true
 }
-fn capitals(t: Text) -> Text {
+// For names: only the letters a to z, and nothing at all for more than 255 bytes, because that is no name.
+pub fn capitals(t: Text) -> Text {
+    if t.len > 255 { return "" }
     let large = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     var out: List[Text] = []
     var from = 0

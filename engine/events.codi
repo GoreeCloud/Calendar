@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Says what happens in calendars. Used to compare the engine with other programs.
+//
+// The input has one or more blocks: a calendar file, a line with `==== ZONE FROM TO`, and the next one. ZONE is the zone
+// of the person who looks. It has to be in the first file.
+use event
+use ical
+use recurrence
+use zone
+
+fn at(t: Text) -> Int! = (try recurrence.parse_moment(t)).at
+fn utc(n: Int) -> Text! = try (recurrence.Moment { at: n, clock: recurrence.Clock.Utc }).text()
+
+fn answer(file: Text, question: Text, zones: List[zone.Zone]) -> Text! {
+    let q = question.split(" ")
+    if q.len != 3 { fail "expected ZONE FROM TO" }
+    let b = try event.read((try ical.parse(file))[0], [])
+    let viewer = try zones.find(fn(z) = z.id == q[0]).or_fail("this zone is not in the first file")
+    var out: List[Text] = []
+    for p in b.problems { out.push("problem {p.uid}: {p.why}") }
+    let view = try b.between(viewer, try at(q[1]), try at(q[2]), 100000)
+    for p in view.problems { out.push("problem {p.uid}: {p.why}") }
+    for o in view.occurrences { out.push("{b.events[o.event].title}/{try utc(o.start)}/{try utc(o.finish)}") }
+    return out.join(" ")
+}
+
+fn main() -> ! uses io {
+    let blocks = (try read_input()).split("\n==== ")
+    var zones: List[zone.Zone] = []
+    for c in (try ical.parse(blocks[0]))[0].components { if c.name == "VTIMEZONE" { zones.push(try zone.read(c)) } }
+    for i in 0..(blocks.len - 1) {
+        // A block begins with the question of the one before it.
+        let file = if i == 0 { blocks[0] } else { blocks[i].slice(blocks[i].find("\n") + 1, blocks[i].len) }
+        let end = blocks[i + 1].find("\n")
+        let question = if end < 0 { blocks[i + 1] } else { blocks[i + 1].slice(0, end) }
+        print(answer(file, question.trim(), zones) catch why { "error: {why}" })
+    }
+}

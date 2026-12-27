@@ -7,7 +7,7 @@
 use ical
 use recurrence
 
-pub struct Zone { pub id: Text, parts: List[Part] }
+pub struct Zone { pub id: Text, pub source: ical.Component, parts: List[Part] }
 // One STANDARD or DAYLIGHT part: from its starts on, the clock is `after` seconds ahead of UTC. The starts are told on
 // the clock that was right until then, which is `before` seconds ahead.
 struct Part { start: Int, before: Int, after: Int, rule: recurrence.Rule?, last: Int, extra: List[Int] }
@@ -17,6 +17,7 @@ const MOST_PARTS = 2000
 // A zone comes from outside too. Real ones have a few rules, and each of them changes the clock every year.
 const MOST_RULES = 60
 const MOST_BACK = 36600
+const MOST_COST = 10000000
 const MOST_STARTS = 10000
 const FAR = 999999999999
 
@@ -37,7 +38,7 @@ pub fn read(c: ical.Component) -> Zone! {
         }
     }
     if parts.len == 0 { fail "a time zone needs a STANDARD or DAYLIGHT part" }
-    return Zone { id: id, parts: parts }
+    return Zone { id: id, source: c, parts: parts }
 }
 fn read_part(c: ical.Component) -> Part! {
     let start = try on_the_wall((try (try c.one("DTSTART")).or_fail("a part of a time zone needs DTSTART")).value)
@@ -85,7 +86,7 @@ pub fn offset(t: Text) -> Int! {
 }
 
 // The part's last start up to a time on the wall.
-fn latest(p: Part, wall: Int) -> Int?! {
+fn latest(p: Part, wall: Int, var budget: Int) -> Int?! {
     if p.start > wall and not p.extra.any(fn(at) = at <= wall) { return Option.None }
     var best = if p.start <= wall { p.start } else { -FAR }
     for at in p.extra { if at <= wall and at > best { best = at } }
@@ -98,7 +99,7 @@ fn latest(p: Part, wall: Int) -> Int?! {
             while to > p.start and to > best {
                 if to < oldest { fail "this time zone has a rule that never comes" }
                 let from = if to - width > p.start { to - width } else { p.start }
-                let found = try recurrence.expand(r, floating(p.start), from, to, MOST_STARTS)
+                let found = try recurrence.expand_within(r, floating(p.start), from, to, MOST_STARTS, var budget)
                 if found.len > 0 {
                     if found[found.len - 1] > best { best = found[found.len - 1] }
                     return Option.Some(best)
@@ -117,6 +118,10 @@ fn floating(at: Int) -> recurrence.Moment = recurrence.Moment { at: at, clock: r
 //
 // Before the first change that the zone tells, the clock that was right until then counts. RFC 5545 leaves that open.
 pub fn Zone.ahead(z: Zone, at: Int) -> Int! {
+    var budget = MOST_COST
+    return try ahead_within(z, at, var budget)
+}
+fn ahead_within(z: Zone, at: Int, var budget: Int) -> Int! {
     var best = -FAR
     var ahead = 0
     var first = FAR
@@ -127,7 +132,7 @@ pub fn Zone.ahead(z: Zone, at: Int) -> Int! {
             first = start
             early = p.before
         }
-        match try latest(p, at + p.before) {
+        match try latest(p, at + p.before, var budget) {
             Some(wall) => {
                 if wall - p.before >= best {
                     best = wall - p.before
@@ -146,6 +151,10 @@ pub struct Span { from: Int, to: Int, first: Int, changes: List[Change] }
 
 // Everything between two moments in UTC. Use it when many times have to be worked out.
 pub fn Zone.span(z: Zone, from: Int, to: Int) -> Span! {
+    var budget = MOST_COST
+    return try span_within(z, from, to, var budget)
+}
+fn span_within(z: Zone, from: Int, to: Int, var budget: Int) -> Span! {
     if from >= to { fail "the time to look at is empty" }
     var changes: List[Change] = []
     for p in z.parts {
@@ -153,20 +162,29 @@ pub fn Zone.span(z: Zone, from: Int, to: Int) -> Span! {
         let end = to + p.before + 1
         var walls = p.extra.filter(fn(at) = at >= begin and at < end)
         match p.rule {
-            Some(r) => { for at in try recurrence.expand(r, floating(p.start), begin, end, MOST_STARTS) { walls.push(at) } },
+            Some(r) => { for at in try recurrence.expand_within(r, floating(p.start), begin, end, MOST_STARTS, var budget) { walls.push(at) } },
             None => { if p.start >= begin and p.start < end { walls.push(p.start) } }
         }
         for at in walls { changes.push(Change { at: at - p.before, after: p.after }) }
         if changes.len > MOST_STARTS { fail "the clocks change too often in this time" }
     }
-    return Span { from: from, to: to, first: try z.ahead(from), changes: changes.sorted_by(fn(a, b) = a.at < b.at) }
+    return Span { from: from, to: to, first: try ahead_within(z, from, var budget), changes: changes.sorted_by(fn(a, b) = a.at < b.at) }
 }
 
 // How many seconds the wall is ahead of UTC at a moment in this stretch.
 pub fn Span.ahead(s: Span, at: Int) -> Int {
-    var ahead = s.first
-    for c in s.changes { if c.at <= at { ahead = c.after } }
-    return ahead
+    let i = after(s.changes, at)
+    return if i == 0 { s.first } else { s.changes[i - 1].after }
+}
+// The place of the first change later than a moment.
+fn after(changes: List[Change], at: Int) -> Int {
+    var low = 0
+    var high = changes.len
+    while low < high {
+        let middle = (low + high) / 2
+        if changes[middle].at <= at { low = middle + 1 } else { high = middle }
+    }
+    return low
 }
 
 pub enum Meaning { Exact, Skipped, Twice }
@@ -177,10 +195,12 @@ pub struct Answer { pub at: Int, pub ahead: Int, pub meaning: Meaning, pub later
 // from before the change, so 2:30 in an hour that is missing becomes 3:30.
 pub fn Span.answer(s: Span, wall: Int) -> Answer! {
     var found: List[Answer] = []
-    var ahead = s.first
-    var begin = s.from
+    // Only what happens within two days can matter.
+    let near = after(s.changes, wall - 2 * DAY)
+    var ahead = if near == 0 { s.first } else { s.changes[near - 1].after }
+    var begin = if near == 0 { s.from } else { s.changes[near - 1].at }
     var skipped: Answer? = Option.None
-    for i in 0..(s.changes.len + 1) {
+    for i in near..(after(s.changes, wall + 2 * DAY) + 1) {
         let end = if i < s.changes.len { s.changes[i].at } else { s.to }
         let at = wall - ahead
         if at >= begin and at < end { found.push(Answer { at: at, ahead: ahead, meaning: Meaning.Exact, later: at }) }
@@ -206,8 +226,16 @@ pub struct Start { pub at: Int, pub wall: Int, pub meaning: Meaning }
 // RFC 5545 asks. An extra date or an exception can be on the wall or in UTC. A start in an hour that is skipped is
 // moved, not dropped, so that a reminder still comes.
 pub fn Zone.occurrences(z: Zone, rule: recurrence.Rule?, start: recurrence.Moment, extra: List[recurrence.Moment], except: List[recurrence.Moment], from: Int, to: Int, most: Int) -> List[Start]! {
+    if from >= to { fail "the time to look at is empty" }
+    var budget = recurrence.MOST_WORK
+    return try (try z.span(from - MARGIN, to + MARGIN)).starts(rule, start, extra, except, from, to, most, var budget)
+}
+// The clock on the wall is less than a day away from UTC. What is asked of a stretch has to stay this far inside of it.
+pub const MARGIN = 432000
+pub fn Span.starts(clock: Span, rule: recurrence.Rule?, start: recurrence.Moment, extra: List[recurrence.Moment], except: List[recurrence.Moment], from: Int, to: Int, most: Int, var budget: Int) -> List[Start]! {
     if start.clock != recurrence.Clock.Floating { fail "the start has to be on the wall clock" }
     if from >= to { fail "the time to look at is empty" }
+    if from - MARGIN < clock.from or to + MARGIN > clock.to { fail "this time is outside of what was asked for" }
     if most < 1 or most > MOST_STARTS { fail "ask for 1 to {MOST_STARTS} starts" }
     if extra.len > MOST_STARTS or except.len > MOST_STARTS { fail "too many extra dates or exceptions" }
     var own = rule
@@ -215,16 +243,15 @@ pub fn Zone.occurrences(z: Zone, rule: recurrence.Rule?, start: recurrence.Momen
         Some(r) => match r.until() {
             Some(u) => {
                 if u.clock != recurrence.Clock.Utc { fail "UNTIL has to be in UTC when the event has a time zone" }
-                own = Option.Some(try r.ending(floating(u.at + try z.ahead(u.at))))
+                // An end far outside of the stretch is read with the nearest clock. It makes no difference there.
+                own = Option.Some(try r.ending(floating(u.at + clock.ahead(u.at))))
             },
             None => {}
         },
         None => {}
     }
-    // The clock on the wall is less than a day away from UTC.
-    let clock = try z.span(from - 5 * DAY, to + 5 * DAY)
     var all: List[Start] = []
-    for wall in try recurrence.occurrences(own, start, [], [], from - 2 * DAY, to + 2 * DAY, MOST_STARTS) {
+    for wall in try recurrence.occurrences_within(own, start, [], [], from - 2 * DAY, to + 2 * DAY, MOST_STARTS, var budget) {
         let a = try clock.answer(wall)
         all.push(Start { at: a.at, wall: wall, meaning: a.meaning })
     }
@@ -258,6 +285,22 @@ pub fn Zone.occurrences(z: Zone, rule: recurrence.Rule?, start: recurrence.Momen
         }
     }
     return out
+}
+
+// A zone with its changes from 1970 to 2100 worked out once. A file with thousands of events asks the same zone again
+// and again.
+pub struct Table { pub zone: Zone, span: Span }
+const TABLE_TO = 4102444800
+pub fn Zone.table(z: Zone, var budget: Int) -> Table! = Table { zone: z, span: try span_within(z, 0, TABLE_TO, var budget) }
+pub fn Table.answer(t: Table, wall: Int, var budget: Int) -> Answer! {
+    if wall > 3 * DAY and wall < TABLE_TO - 3 * DAY { return try t.span.answer(wall) }
+    return try (try span_within(t.zone, wall - 3 * DAY, wall + 3 * DAY, var budget)).answer(wall)
+}
+pub fn Table.span(t: Table, from: Int, to: Int, var budget: Int) -> Span! {
+    if from < 0 or to > TABLE_TO or from >= to { return try span_within(t.zone, from, to, var budget) }
+    var changes: List[Change] = []
+    for i in after(t.span.changes, from)..after(t.span.changes, to) { changes.push(t.span.changes[i]) }
+    return Span { from: from, to: to, first: t.span.ahead(from), changes: changes }
 }
 
 // For the tests: Chicago since 2007, and Lord Howe Island, where the clock moves by half an hour.

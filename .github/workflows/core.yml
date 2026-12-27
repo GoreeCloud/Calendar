@@ -25,7 +25,7 @@ jobs:
       - name: Test calendar foundation
         run: |
           C="$RUNNER_TEMP/codi/target/release/codi"
-          for f in calendar recurrence ical zone expand zones; do
+          for f in calendar recurrence ical zone event expand zones events; do
             "$C" format --check "engine/$f.codi"
             "$C" check "engine/$f.codi"
           done
@@ -33,6 +33,7 @@ jobs:
           "$C" test engine/recurrence.codi --check-memory
           "$C" test engine/ical.codi --check-memory
           "$C" test engine/zone.codi --check-memory
+          "$C" test engine/event.codi --check-memory
       - name: Compare recurrence with the answers of python-dateutil
         run: |
           "$RUNNER_TEMP/codi/target/release/codi" build engine/expand.codi -o "$RUNNER_TEMP/expand"
@@ -41,3 +42,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/codi/target/release/codi" build engine/zones.codi -o "$RUNNER_TEMP/zones"
           python3 tests/zones_compare.py check tests/zones_answers.txt "$RUNNER_TEMP/zones"
+      - name: Compare events with the answers of another program
+        run: |
+          "$RUNNER_TEMP/codi/target/release/codi" build engine/events.codi -o "$RUNNER_TEMP/events"
+          python3 tests/events_compare.py check tests/events_answers.txt "$RUNNER_TEMP/events"
