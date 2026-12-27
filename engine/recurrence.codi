@@ -14,7 +14,7 @@ const FIRST_DAY = -719162
 const LAST_DAY = 2932896
 // What one question may cost. A rule comes from outside, so it may never keep the program busy without an end.
 const MOST_RESULTS = 10000
-const MOST_WORK = 1000000
+pub const MOST_WORK = 1000000
 const MOST_TEXT = 4096
 
 fn down(a: Int, b: Int) -> Int = if a % b < 0 { a / b - 1 } else { a / b }
@@ -189,6 +189,11 @@ fn in_order(l: List[Int]) -> List[Int] {
 // The event's own start always is the first one, also when the rule alone would not give it, and COUNT counts it.
 // More than `most` starts, or a rule that takes too much work, is an error: half an answer would look like a whole one.
 pub fn expand(rule: Rule, start: Moment, from: Int, to: Int, most: Int) -> List[Int]! {
+    var budget = MOST_WORK
+    return try expand_within(rule, start, from, to, most, var budget)
+}
+// The same, for many rules that share what they may cost together.
+pub fn expand_within(rule: Rule, start: Moment, from: Int, to: Int, most: Int, var budget: Int) -> List[Int]! {
     if from >= to { fail "the time to look at is empty" }
     if most < 1 or most > MOST_RESULTS { fail "ask for 1 to {MOST_RESULTS} starts" }
     let first = down(start.at, DAY)
@@ -203,12 +208,11 @@ pub fn expand(rule: Rule, start: Moment, from: Int, to: Int, most: Int) -> List[
     // Without COUNT nothing before `begin` matters, so the work starts there.
     var turn = if r.count > 0 { 0 } else { turn_at(r, start.at, begin) }
     var counted = 1
-    var work = 0
     while r.count == 0 or counted < r.count {
         let round = one_turn(r, start.at, turn)
         if round.begin >= end { return out }
-        work += round.work
-        if work > MOST_WORK { fail "this rule takes too much work" }
+        budget -= round.work
+        if budget < 0 or round.work > MOST_WORK { fail "this rule takes too much work" }
         for at in round.found {
             if at > start.at {
                 if at >= end or (r.count > 0 and counted >= r.count) { return out }
@@ -226,10 +230,14 @@ pub fn expand(rule: Rule, start: Moment, from: Int, to: Int, most: Int) -> List[
 
 // All starts of an event: its own, those of its rule and the extra ones (RDATE), without the exceptions (EXDATE).
 pub fn occurrences(rule: Rule?, start: Moment, extra: List[Moment], except: List[Moment], from: Int, to: Int, most: Int) -> List[Int]! {
+    var budget = MOST_WORK
+    return try occurrences_within(rule, start, extra, except, from, to, most, var budget)
+}
+pub fn occurrences_within(rule: Rule?, start: Moment, extra: List[Moment], except: List[Moment], from: Int, to: Int, most: Int, var budget: Int) -> List[Int]! {
     if extra.len > MOST_RESULTS or except.len > MOST_RESULTS { fail "too many extra dates or exceptions" }
     var all: List[Int] = []
     match rule {
-        Some(r) => { all = try expand(r, start, from, to, most) },
+        Some(r) => { all = try expand_within(r, start, from, to, most, var budget) },
         None => {
             if from >= to { fail "the time to look at is empty" }
             if most < 1 or most > MOST_RESULTS { fail "ask for 1 to {MOST_RESULTS} starts" }
@@ -332,16 +340,31 @@ fn cost(r: Rule) -> Int = 1 + (r.days.len + r.month_days.len + r.year_days.len +
 fn over(turn: Int) -> Turn = Turn { begin: OVER, found: [], work: 1, next: turn + 1 }
 fn days_turn(r: Rule, first: Int, days: Int, turn: Int) -> Turn {
     if first > LAST_DAY { return over(turn) }
-    let times = r.hours.len * r.minutes.len * r.seconds.len
     var found: List[Int] = []
+    var looked = 0
+    if r.every == Every.Year and r.months.len > 0 {
+        // Only the months that the rule names. They are in order.
+        let year = calendar.parts_of(first).year
+        for m in r.months {
+            looked += calendar.month_days(year, m)
+            gather(r, calendar.number_of(year, m, 1), calendar.month_days(year, m), var found)
+        }
+    } else {
+        looked = days
+        gather(r, first, days, var found)
+    }
+    // One year with every second of it would be 31 million starts. `expand` turns this into an error.
+    if found.len > MOST_WORK { return Turn { begin: first * DAY, found: [], work: MOST_WORK + 1, next: turn + 1 } }
+    return Turn { begin: first * DAY, found: picked(r, found), work: looked * cost(r) + found.len + 1, next: turn + 1 }
+}
+// Adds the starts of some days. It stops soon after there are too many.
+fn gather(r: Rule, first: Int, days: Int, var found: List[Int]) {
     for day in first..(first + days) {
-        // One year with every second of it would be 31 million starts. `expand` turns this into an error.
-        if found.len + times > MOST_WORK { return Turn { begin: first * DAY, found: [], work: MOST_WORK + 1, next: turn + 1 } }
+        if found.len > MOST_WORK { return }
         if day >= FIRST_DAY and day <= LAST_DAY and wanted(r, day) {
             for h in r.hours { for m in r.minutes { for s in r.seconds { found.push(day * DAY + h * 3600 + m * 60 + s) } } }
         }
     }
-    return Turn { begin: first * DAY, found: picked(r, found), work: days * cost(r) + found.len, next: turn + 1 }
 }
 // Hours, minutes and seconds. What a day, hour or minute rules out is skipped as a whole.
 fn short_turn(r: Rule, start: Int, turn: Int) -> Turn {

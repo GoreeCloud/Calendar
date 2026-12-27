@@ -1,0 +1,703 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The events in a calendar file (VEVENT, RFC 5545 section 3.6.1), and when they happen.
+//
+// The file itself stays the truth. An event is read from its part of the file, and a change is made in that part, so
+// everything that Calendar does not know is still there afterwards. An event that can not be read is named with the
+// reason. It never disappears in silence, and it does not take the others with it.
+use ical
+use recurrence
+use zone
+
+// A time as the file tells it. `zone` is empty for whole days, for UTC, and for a time that is meant wherever one is.
+pub struct Time { pub at: Int, pub clock: recurrence.Clock, pub zone: Text }
+
+pub struct Event {
+    pub uid: Text, pub title: Text, pub place: Text, pub notes: Text,
+    pub start: Time,
+    // How long it takes: whole days on the wall clock, and then seconds.
+    pub days: Int, pub seconds: Int,
+    pub repeats: Bool, pub cancelled: Bool, pub busy: Bool, pub sequence: Int,
+    // For a changed single occurrence: the start that it had before.
+    pub original: Time?,
+    pub source: ical.Component,
+    rule: recurrence.Rule?, extra: List[recurrence.Moment], except: List[recurrence.Moment],
+    key: Int, stamp: Int, index: Int
+}
+pub struct Problem { pub uid: Text, pub why: Text }
+// All that belongs to one UID: the event, or -1, and its changed occurrences.
+struct Series { uid: Text, main: Int, changes: List[Int], keys: Map[Int, Int] }
+pub struct Book {
+    pub source: ical.Component, pub events: List[Event], pub problems: List[Problem],
+    tables: Map[Text, zone.Table], known: List[zone.Zone], series: List[Series], names: Map[Text, Int]
+}
+
+const DAY = 86400
+const MOST_EVENTS = 50000
+const MOST_DATES = 10000
+// For one event, and for all together.
+const MOST_OF_ONE = 10000
+const MOST_RESULTS = 100000
+// What reading a file or asking it one question may cost.
+const MOST_COST = 10000000
+// A hundred years. Nothing lasts longer, and nothing has to be looked for further back.
+const MOST_DAYS = 36600
+
+// Reads a VCALENDAR. `known` are zones that the program has already, for files that name one without telling it.
+pub fn read(c: ical.Component, known: List[zone.Zone]) -> Book! {
+    if c.name != "VCALENDAR" { fail "this is not a calendar" }
+    var budget = MOST_COST
+    var problems: List[Problem] = []
+    var tables: Map[Text, zone.Table] = Map.new()
+    for inner in c.components {
+        if inner.name == "VTIMEZONE" {
+            let z = zone.read(inner) catch why {
+                problems.push(Problem { uid: "", why: "a time zone can not be read: {why}" })
+                continue
+            }
+            if tables.has(z.id) { problems.push(Problem { uid: "", why: "the time zone {z.id} is there twice, and the first one counts" }) } else {
+                let t = z.table(var budget) catch why {
+                    problems.push(Problem { uid: "", why: "the time zone {z.id} can not be used: {why}" })
+                    continue
+                }
+                tables.set(z.id, t)
+            }
+        }
+    }
+    for z in known { if not tables.has(z.id) { tables.set(z.id, try z.table(var budget)) } }
+    var events: List[Event] = []
+    var series: List[Series] = []
+    var names: Map[Text, Int] = Map.new()
+    for i in 0..c.components.len {
+        if c.components[i].name == "VEVENT" {
+            if events.len >= MOST_EVENTS { fail "there are too many events in this file" }
+            let e = read_event(c.components[i], i, tables, var budget) catch why {
+                if budget < 0 { fail "this file takes too much work" }
+                problems.push(Problem { uid: name_of(c.components[i]), why: why })
+                continue
+            }
+            if not names.has(e.uid) {
+                names.set(e.uid, series.len)
+                series.push(Series { uid: e.uid, main: -1, changes: [], keys: Map.new() })
+            }
+            let at = names.get(e.uid).otherwise(0)
+            // Two with the same name: the newer one counts, as RFC 5545 says for SEQUENCE.
+            let old = if e.original.is_some() { series[at].keys.get(e.key).otherwise(-1) } else { series[at].main }
+            if old >= 0 {
+                problems.push(Problem { uid: e.uid, why: "it is there twice, and the newer one counts" })
+                if newer(e, events[old]) { events[old] = e }
+            } else {
+                if e.original.is_some() {
+                    series[at].keys.set(e.key, events.len)
+                    series[at].changes.push(events.len)
+                } else { series[at].main = events.len }
+                events.push(e)
+            }
+        }
+    }
+    for s in series {
+        if s.main >= 0 {
+            for i in s.changes {
+                if family(events[i].original.otherwise(events[i].start)) != family(events[s.main].start) { problems.push(Problem { uid: s.uid, why: "a changed occurrence names a day of another kind than the event has" }) }
+            }
+        }
+    }
+    return Book { source: c, events: events, problems: problems, tables: tables, known: known, series: series, names: names }
+}
+fn newer(a: Event, b: Event) -> Bool = a.sequence > b.sequence or (a.sequence == b.sequence and a.stamp > b.stamp)
+fn name_of(c: ical.Component) -> Text {
+    let found = c.all("UID")
+    return if found.len > 0 { found[0].value } else { "" }
+}
+// Whole days, times wherever one is, and moments in UTC are never compared with each other.
+fn family(t: Time) -> recurrence.Clock = if t.zone != "" { recurrence.Clock.Utc } else { t.clock }
+
+fn read_event(c: ical.Component, index: Int, tables: Map[Text, zone.Table], var budget: Int) -> Event! {
+    let uid = (try (try c.one("UID")).or_fail("it has no UID")).value
+    if uid == "" { fail "it has no UID" }
+    let start = try time_of(try (try c.one("DTSTART")).or_fail("it has no DTSTART"))
+    let begin = try moment_of(start, tables, var budget)
+    var days = 0
+    var seconds = 0
+    let finish = try c.one("DTEND")
+    let length = try c.one("DURATION")
+    if finish.is_some() and length.is_some() { fail "it has both DTEND and DURATION" }
+    match finish {
+        Some(p) => {
+            let end = try time_of(p)
+            if family(end) != family(start) { fail "DTEND is of another kind than DTSTART" }
+            // RFC 5545: with DTEND, every occurrence takes exactly the same time.
+            seconds = (try moment_of(end, tables, var budget)) - begin
+            if seconds < 0 { fail "it ends before it starts" }
+        },
+        None => {}
+    }
+    match length {
+        Some(p) => {
+            let l = try read_length(p.value)
+            days = l.days
+            seconds = l.seconds
+        },
+        None => {}
+    }
+    if start.clock == recurrence.Clock.Day {
+        if seconds % DAY != 0 { fail "a whole-day event can not last a part of a day" }
+        days += seconds / DAY
+        seconds = 0
+        // Without an end it is one day. Some programs write the same day as the end and mean that too.
+        if days == 0 { days = 1 }
+    }
+    if days + seconds / DAY > MOST_DAYS { fail "it lasts more than a hundred years" }
+    var rule: recurrence.Rule? = Option.None
+    match try c.one("RRULE") {
+        Some(p) => { rule = Option.Some(try recurrence.parse_rule(p.value)) },
+        None => {}
+    }
+    try check_rule(rule, start)
+    let extra = try dates_of(c.all("RDATE"), start, tables, var budget)
+    let except = try dates_of(c.all("EXDATE"), start, tables, var budget)
+    var original: Time? = Option.None
+    var key = 0
+    match try c.one("RECURRENCE-ID") {
+        Some(p) => {
+            if p.param("RANGE").is_some() { fail "it changes this and all later occurrences, which this version can not do" }
+            if rule.is_some() or extra.len > 0 { fail "a changed single occurrence can not repeat" }
+            let t = try time_of(p)
+            original = Option.Some(t)
+            key = try moment_of(t, tables, var budget)
+        },
+        None => {}
+    }
+    let status = ical.capitals(try text_of(c, "STATUS"))
+    var stamp = 0
+    match try c.one("DTSTAMP") {
+        Some(p) => { stamp = (recurrence.parse_moment(p.value) catch _ { recurrence.Moment { at: 0, clock: recurrence.Clock.Utc } }).at },
+        None => {}
+    }
+    return Event {
+        uid: uid, title: try text_of(c, "SUMMARY"), place: try text_of(c, "LOCATION"), notes: try text_of(c, "DESCRIPTION"),
+        start: start, days: days, seconds: seconds,
+        repeats: rule.is_some() or extra.len > 0, cancelled: status == "CANCELLED", busy: ical.capitals(try text_of(c, "TRANSP")) != "TRANSPARENT",
+        sequence: try sequence_of(c), original: original, source: c,
+        rule: rule, extra: extra, except: except, key: key, stamp: stamp, index: index
+    }
+}
+// RFC 5545 fixes how the end of a rule is written. Another way would be a guess about the last day.
+fn check_rule(rule: recurrence.Rule?, start: Time) -> ! {
+    match rule {
+        Some(r) => match r.until() {
+            Some(u) => { if u.clock != family(start) { fail "UNTIL is of another kind than DTSTART" } },
+            None => {}
+        },
+        None => {}
+    }
+}
+fn sequence_of(c: ical.Component) -> Int! {
+    match try c.one("SEQUENCE") {
+        Some(p) => {
+            if p.value.len > 9 { fail "SEQUENCE is not a number" }
+            let n = p.value.parse_int() catch _ { fail "SEQUENCE is not a number" }
+            return if n < 0 { fail "SEQUENCE is not a number" } else { n }
+        },
+        None => return 0
+    }
+}
+
+// Reads the time in a property such as `DTSTART;TZID=America/Chicago:20261227T090000`.
+fn time_of(p: ical.Property) -> Time! {
+    let list = try times_of(p)
+    if list.len != 1 { fail "{p.name} has more than one time" }
+    return list[0]
+}
+fn times_of(p: ical.Property) -> List[Time]! {
+    let kind = ical.capitals(p.param("VALUE").otherwise(""))
+    if kind != "" and kind != "DATE" and kind != "DATE-TIME" { fail "{p.name} is written as {kind}, which this version does not know" }
+    let name = p.param("TZID").otherwise("")
+    var out: List[Time] = []
+    for t in p.value.split(",") {
+        let m = recurrence.parse_moment(t) catch why { fail "{p.name}: {why}" }
+        let day = m.clock == recurrence.Clock.Day
+        if (kind == "DATE" and not day) or (kind == "DATE-TIME" and day) { fail "{p.name} is not a {kind}" }
+        if name != "" and m.clock == recurrence.Clock.Utc { fail "{p.name} names a time zone and is in UTC" }
+        out.push(Time { at: m.at, clock: m.clock, zone: if day { "" } else { name } })
+    }
+    return out
+}
+// The moment in UTC for a time that has one. Whole days and times without a zone stay on the wall clock.
+fn moment_of(t: Time, tables: Map[Text, zone.Table], var budget: Int) -> Int! {
+    if t.zone == "" { return t.at }
+    let table = try tables.get(t.zone).or_fail("the time zone {t.zone} is not in the file")
+    return (try table.answer(t.at, var budget)).at
+}
+fn dates_of(list: List[ical.Property], start: Time, tables: Map[Text, zone.Table], var budget: Int) -> List[recurrence.Moment]! {
+    var out: List[recurrence.Moment] = []
+    for p in list {
+        for t in try times_of(p) {
+            if out.len >= MOST_DATES { fail "it has too many single dates" }
+            if family(t) != family(start) { fail "{p.name} is of another kind than DTSTART" }
+            // In the zone of the event it stays on the wall. Everything else becomes a moment.
+            let same = t.zone == start.zone
+            out.push(recurrence.Moment { at: if same { t.at } else { try moment_of(t, tables, var budget) }, clock: if same { t.clock } else { recurrence.Clock.Utc } })
+        }
+    }
+    return out
+}
+
+struct Length { days: Int, seconds: Int }
+// Reads `P1W`, `P2DT3H` or `PT1H30M`. RFC 5545 calls the days nominal: a day stays a day when the clocks change.
+fn read_length(t: Text) -> Length! {
+    let bad = "DURATION is not a length such as PT1H30M"
+    var at = if t.starts_with("+") { 1 } else { 0 }
+    if at >= t.len or t.byte(at) != 80 { fail bad }
+    at += 1
+    var days = 0
+    var seconds = 0
+    var last = 0
+    var clock = false
+    while at < t.len {
+        if t.byte(at) == 84 and not clock {
+            clock = true
+            at += 1
+            if at >= t.len { fail bad }
+        }
+        let from = at
+        while at < t.len and t.byte(at) >= 48 and t.byte(at) <= 57 { at += 1 }
+        if at == from or at >= t.len or at - from > 9 { fail bad }
+        let n = try t.slice(from, at).parse_int()
+        let order = "WDHMS".find(t.slice(at, at + 1)) + 1
+        // Weeks stand alone.
+        if order <= last or last == 1 or clock != (order > 2) { fail bad }
+        last = order
+        match order {
+            1 => days += n * 7,
+            2 => days += n,
+            3 => seconds += n * 3600,
+            4 => seconds += n * 60,
+            _ => seconds += n
+        }
+        at += 1
+    }
+    if last == 0 { fail bad }
+    return Length { days: days, seconds: seconds }
+}
+
+fn text_of(c: ical.Component, name: Text) -> Text! {
+    match try c.one(name) {
+        Some(p) => return plain(p.value),
+        None => return ""
+    }
+}
+// Turns `\n`, `\,`, `\;` and `\\` into what they mean, and back.
+pub fn plain(t: Text) -> Text {
+    var out: List[Text] = []
+    var from = 0
+    var at = 0
+    while at < t.len {
+        if t.byte(at) == 92 and at + 1 < t.len {
+            let next = t.byte(at + 1)
+            if next == 92 or next == 44 or next == 59 or next == 110 or next == 78 {
+                out.push(t.slice(from, at))
+                out.push(if next == 110 or next == 78 { "\n" } else { t.slice(at + 1, at + 2) })
+                at += 1
+                from = at + 1
+            }
+        }
+        at += 1
+    }
+    if from == 0 { return t }
+    out.push(t.slice(from, t.len))
+    return out.join("")
+}
+pub fn escaped(t: Text) -> Text = t.split("\\").join("\\\\").split(";").join("\\;").split(",").join("\\,").split("\r\n").join("\\n").split("\n").join("\\n")
+
+// One time that an event happens. `start` and `finish` are moments in UTC, also for whole days: midnight for the
+// person who looks. `key` says which occurrence of the series it is, also after it was moved.
+pub struct Occurrence { pub event: Int, pub start: Int, pub finish: Int, pub key: Int, pub whole_day: Bool, pub meaning: zone.Meaning }
+
+// `problems` names the events that could not be worked out. The others are there.
+pub struct View { pub occurrences: List[Occurrence], pub problems: List[Problem] }
+
+// Everything that happens between two moments, also if it began before, in order. `viewer` is the zone of the person
+// who looks: whole days and times without a zone depend on it.
+//
+// Cancelled events are there too, because a person wants to see them struck out. `events[o.event].cancelled` tells.
+pub fn Book.between(b: Book, viewer: zone.Zone, from: Int, to: Int, most: Int) -> View! {
+    if from >= to { fail "the time to look at is empty" }
+    if most < 1 or most > MOST_RESULTS { fail "ask for 1 to {MOST_RESULTS} occurrences" }
+    var budget = MOST_COST
+    let here = try viewer.table(var budget)
+    var out: List[Occurrence] = []
+    var problems: List[Problem] = []
+    for s in b.series {
+        if s.main >= 0 {
+            for o in try one_of(b, s.main, here, from, to, var budget, var problems) { if not is_changed(b, s, o.key) and seen(o, from, to) { out.push(o) } }
+        }
+        for i in s.changes { for o in try one_of(b, i, here, from, to, var budget, var problems) { if seen(o, from, to) { out.push(o) } } }
+        if out.len > most { fail "there are more than {most} occurrences" }
+    }
+    let sorted = out.sorted_by(fn(x, y) = x.start < y.start or (x.start == y.start and (x.finish < y.finish or (x.finish == y.finish and x.event < y.event))))
+    return View { occurrences: sorted, problems: problems }
+}
+// One event that repeats every second must not hide the others. So each has a limit of its own, and all share one too.
+fn one_of(b: Book, index: Int, here: zone.Table, from: Int, to: Int, var budget: Int, var problems: List[Problem]) -> List[Occurrence]! {
+    if budget < 0 { fail "this question takes too much work" }
+    let share = if budget < recurrence.MOST_WORK { budget } else { recurrence.MOST_WORK }
+    var own = share
+    let found = happenings(b, index, here, from, to, var own) catch why {
+        problems.push(Problem { uid: b.events[index].uid, why: why })
+        []
+    }
+    budget -= share - own
+    return found
+}
+fn is_changed(b: Book, s: Series, key: Int) -> Bool {
+    let i = s.keys.get(key).otherwise(-1)
+    return i >= 0 and family(b.events[i].original.otherwise(b.events[i].start)) == family(b.events[s.main].start)
+}
+fn seen(o: Occurrence, from: Int, to: Int) -> Bool = o.start < to and (o.finish > from or (o.start == o.finish and o.start >= from))
+
+// The occurrences of one event that can touch a stretch of time. Some may lie just outside of it.
+fn happenings(b: Book, index: Int, here: zone.Table, from: Int, to: Int, var budget: Int) -> List[Occurrence]! {
+    let e = b.events[index]
+    // Even an event that is ruled out at once costs something.
+    budget -= 1 + (e.extra.len + e.except.len) / 8
+    let back = from - (e.days + 2) * DAY - e.seconds
+    let ahead = to + 2 * DAY
+    var out: List[Occurrence] = []
+    if e.start.zone != "" {
+        let table = try b.tables.get(e.start.zone).or_fail("the time zone {e.start.zone} is not in the file")
+        let clock = try table.span(back - zone.MARGIN, ahead + zone.MARGIN, var budget)
+        for s in try clock.starts(e.rule, recurrence.Moment { at: e.start.at, clock: recurrence.Clock.Floating }, e.extra, e.except, back, ahead, MOST_OF_ONE, var budget) {
+            let end = if e.days == 0 { s.at } else { (try table.answer(s.wall + e.days * DAY, var budget)).at }
+            out.push(Occurrence { event: index, start: s.at, finish: end + e.seconds, key: if e.original.is_some() { e.key } else { s.at }, whole_day: false, meaning: s.meaning })
+        }
+        return out
+    }
+    let day = e.start.clock == recurrence.Clock.Day
+    for at in try recurrence.occurrences_within(e.rule, recurrence.Moment { at: e.start.at, clock: e.start.clock }, e.extra, e.except, back, ahead, MOST_OF_ONE, var budget) {
+        let key = if e.original.is_some() { e.key } else { at }
+        if e.start.clock == recurrence.Clock.Utc {
+            out.push(Occurrence { event: index, start: at, finish: at + e.days * DAY + e.seconds, key: key, whole_day: false, meaning: zone.Meaning.Exact })
+        } else {
+            let a = try here.answer(at, var budget)
+            let end = if e.days == 0 { a.at } else { (try here.answer(at + e.days * DAY, var budget)).at }
+            out.push(Occurrence { event: index, start: a.at, finish: end + e.seconds, key: key, whole_day: day, meaning: a.meaning })
+        }
+    }
+    return out
+}
+
+// Changing a calendar. Every change gives a new book and leaves the old one alone, so it can be undone.
+
+// Writes a time as a property.
+fn written(name: Text, t: Time) -> ical.Property! {
+    let value = try (recurrence.Moment { at: t.at, clock: t.clock }).text()
+    if t.zone != "" { return ical.Property { name: name, params: [ical.Param { name: "TZID", values: [t.zone] }], value: value } }
+    return ical.Property { name: name, params: if t.clock == recurrence.Clock.Day { [ical.Param { name: "VALUE", values: ["DATE"] }] } else { [] }, value: value }
+}
+fn simple(name: Text, value: Text) -> ical.Property = ical.Property { name: name, params: [], value: value }
+fn utc(at: Int) -> Text! = try (recurrence.Moment { at: at, clock: recurrence.Clock.Utc }).text()
+// Puts a property in the place of all with its name.
+fn put(var c: ical.Component, p: ical.Property) {
+    var out: List[ical.Property] = []
+    var done = false
+    for old in c.properties {
+        if old.name != p.name { out.push(old) } else {
+            if not done { out.push(p) }
+            done = true
+        }
+    }
+    if not done { out.push(p) }
+    c.properties = out
+}
+fn drop(var c: ical.Component, names: List[Text]) { c.properties = c.properties.filter(fn(p) = not names.contains(p.name)) }
+
+// The part of a file for a new event. `now` is a moment in UTC.
+pub fn new_event(uid: Text, title: Text, start: Time, finish: Time, now: Int) -> ical.Component! {
+    if uid == "" { fail "an event needs a UID" }
+    var c = ical.Component { name: "VEVENT", properties: [simple("UID", uid), simple("DTSTAMP", try utc(now)), simple("CREATED", try utc(now))], components: [] }
+    try set_times(var c, start, finish)
+    set_text(var c, "SUMMARY", title)
+    return c
+}
+// SUMMARY, LOCATION or DESCRIPTION. Empty text takes the line away.
+pub fn set_text(var c: ical.Component, name: Text, value: Text) {
+    if value == "" { drop(var c, [name]) } else { put(var c, simple(name, escaped(value))) }
+}
+pub fn set_times(var c: ical.Component, start: Time, finish: Time) -> ! {
+    put(var c, try written("DTSTART", start))
+    put(var c, try written("DTEND", finish))
+    drop(var c, ["DURATION"])
+}
+// Says that the event was changed now, so that other programs take this version.
+pub fn touch(var c: ical.Component, now: Int) -> ! {
+    put(var c, simple("DTSTAMP", try utc(now)))
+    put(var c, simple("LAST-MODIFIED", try utc(now)))
+    put(var c, simple("SEQUENCE", "{(try sequence_of(c)) + 1}"))
+}
+
+// Adds an event, or takes it instead of the one with the same UID and the same occurrence. One that could not be saved
+// and read back the same is refused, so a book can always be saved.
+pub fn Book.with(b: Book, c: ical.Component) -> Book! {
+    if c.name != "VEVENT" { fail "this is not an event" }
+    if (try ical.parse(try c.text())) != [c] { fail "this event can not be saved as it is" }
+    var budget = MOST_COST
+    let e = try read_event(c, 0, b.tables, var budget)
+    var file = b.source
+    let s = b.find(e.uid)
+    let old = if s < 0 { -1 } else { if e.original.is_some() { b.series[s].keys.get(e.key).otherwise(-1) } else { b.series[s].main } }
+    if old >= 0 { file.components[b.events[old].index] = c } else { file.components.push(c) }
+    // A file has to tell every zone that it names.
+    for z in b.known {
+        let there = file.components.any(fn(x) = x.name == "VTIMEZONE" and (x.all("TZID").first()).otherwise(ical.Property { name: "", params: [], value: "" }).value == z.id)
+        if not there and names_zone(c, z.id) {
+            var all = [z.source]
+            for x in file.components { all.push(x) }
+            file.components = all
+        }
+    }
+    return try read(file, b.known)
+}
+fn names_zone(c: ical.Component, id: Text) -> Bool = c.properties.any(fn(p) = p.param("TZID").otherwise("") == id)
+// Takes away an event with all its occurrences.
+pub fn Book.without(b: Book, uid: Text) -> Book! {
+    if b.find(uid) < 0 { fail "there is no event {uid}" }
+    var file = b.source
+    file.components = file.components.filter(fn(c) = c.name != "VEVENT" or name_of(c) != uid)
+    return try read(file, b.known)
+}
+fn Book.find(b: Book, uid: Text) -> Int = b.names.get(uid).otherwise(-1)
+
+// The time of one occurrence, on the clock of its event. Fails if the event does not happen then.
+fn time_at(b: Book, e: Event, key: Int) -> Time! {
+    var budget = MOST_COST
+    let missing = "the event does not happen then"
+    if e.start.zone != "" {
+        let table = try b.tables.get(e.start.zone).or_fail(missing)
+        let clock = try table.span(key - zone.MARGIN, key + 1 + zone.MARGIN, var budget)
+        let found = try clock.starts(e.rule, recurrence.Moment { at: e.start.at, clock: recurrence.Clock.Floating }, e.extra, e.except, key, key + 1, 9, var budget)
+        if found.len != 1 { fail missing }
+        // A single date can be the second of two equal times. Only UTC can say that.
+        let same = (try table.answer(found[0].wall, var budget)).at == key
+        return if same { Time { at: found[0].wall, clock: recurrence.Clock.Floating, zone: e.start.zone } } else { Time { at: key, clock: recurrence.Clock.Utc, zone: "" } }
+    }
+    if (try recurrence.occurrences_within(e.rule, recurrence.Moment { at: e.start.at, clock: e.start.clock }, e.extra, e.except, key, key + 1, 9, var budget)).len != 1 { fail missing }
+    return Time { at: key, clock: e.start.clock, zone: "" }
+}
+// One occurrence as a part of its own, ready to be changed and given to `with`. The rest of the series stays.
+pub fn Book.single(b: Book, uid: Text, key: Int) -> ical.Component! {
+    let s = b.find(uid)
+    if s < 0 { fail "there is no event {uid}" }
+    let changed = b.series[s].keys.get(key).otherwise(-1)
+    if changed >= 0 { return b.events[changed].source }
+    if b.series[s].main < 0 { fail "the event does not happen then" }
+    let e = b.events[b.series[s].main]
+    if not e.repeats { fail "the event does not repeat" }
+    let t = try time_at(b, e, key)
+    var c = e.source
+    let end = c.all("DTEND")
+    drop(var c, ["RRULE", "RDATE", "EXDATE", "DTEND", "DURATION"])
+    put(var c, try written("RECURRENCE-ID", t))
+    put(var c, try written("DTSTART", t))
+    // The length is told, not the end, because that is the same in every zone.
+    if end.len > 0 or e.source.all("DURATION").len > 0 { put(var c, simple("DURATION", length_text(e.days, e.seconds))) }
+    return c
+}
+fn length_text(days: Int, seconds: Int) -> Text {
+    if seconds == 0 { return if days > 0 { "P{days}D" } else { "PT0S" } }
+    return "P" + (if days > 0 { "{days}D" } else { "" }) + "T{seconds / 3600}H{seconds % 3600 / 60}M{seconds % 60}S"
+}
+// Takes one occurrence out of a series.
+pub fn Book.skipping(b: Book, uid: Text, key: Int, now: Int) -> Book! {
+    let s = b.find(uid)
+    if s < 0 or b.series[s].main < 0 { fail "there is no event {uid}" }
+    let e = b.events[b.series[s].main]
+    if not e.repeats { fail "the event does not repeat" }
+    let t = try time_at(b, e, key)
+    var c = e.source
+    c.properties.push(try written("EXDATE", t))
+    try touch(var c, now)
+    var file = b.source
+    file.components[e.index] = c
+    let changed = b.series[s].keys.get(key).otherwise(-1)
+    if changed >= 0 {
+        var kept: List[ical.Component] = []
+        for i in 0..file.components.len { if i != b.events[changed].index { kept.push(file.components[i]) } }
+        file.components = kept
+    }
+    return try read(file, b.known)
+}
+
+// For the tests: a calendar with the zone of Chicago since 2007.
+const CHICAGO = "BEGIN:VTIMEZONE\nTZID:America/Chicago\nBEGIN:DAYLIGHT\nDTSTART:20070311T020000\nTZOFFSETFROM:-0600\nTZOFFSETTO:-0500\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\nEND:DAYLIGHT\nBEGIN:STANDARD\nDTSTART:20071104T020000\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0600\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\nEND:STANDARD\nEND:VTIMEZONE\n"
+fn chicago() -> zone.Zone! = try zone.read((try ical.parse(CHICAGO))[0])
+fn book_of(events: Text) -> Book! = try read((try ical.parse("BEGIN:VCALENDAR\nVERSION:2.0\nX-MINE:kept\n{CHICAGO}{events}END:VCALENDAR"))[0], [])
+fn vevent(lines: Text) -> Text = "BEGIN:VEVENT\n{lines}\nEND:VEVENT\n"
+fn at(t: Text) -> Int! = (try recurrence.parse_moment(t)).at
+fn shown(b: Book, from: Text, to: Text) -> Text! {
+    var out: List[Text] = []
+    for o in (try b.between(try chicago(), try at(from), try at(to), 100)).occurrences { out.push("{b.events[o.event].title} {try utc(o.start)} {(o.finish - o.start) / 60}") }
+    return out.join(", ")
+}
+fn trouble(lines: Text) -> Text {
+    let b = book_of(vevent(lines)) catch e { return "the whole file: {e}" }
+    return if b.problems.len == 1 and b.events.len == 0 { b.problems[0].why } else { "read" }
+}
+const LESSON = "UID:lesson\nDTSTAMP:20260101T000000Z\nSUMMARY:Piano\\, with Ada\nLOCATION:Room 1\\; upstairs\nDTSTART;TZID=America/Chicago:20260302T170000\nDTEND;TZID=America/Chicago:20260302T180000\nRRULE:FREQ=WEEKLY;UNTIL=20260330T220000Z\nX-SEEN:never"
+
+test "an event is read" {
+    let b = try book_of(vevent("{LESSON}\nDESCRIPTION:One\\nTwo\\\\\nSTATUS:confirmed\nSEQUENCE:3"))
+    expect b.problems.len == 0 and b.events.len == 1
+    let e = b.events[0]
+    expect e.uid == "lesson" and e.title == "Piano, with Ada" and e.place == "Room 1; upstairs" and e.notes == "One\nTwo\\"
+    expect e.start.zone == "America/Chicago" and e.seconds == 3600 and e.days == 0 and e.repeats and e.busy and not e.cancelled and e.sequence == 3
+}
+test "text is written as it was meant" {
+    for t in ["", "a, b; c\\ d\ne", "\\n is not a line", "\\\\n", "Grüße €"] { expect plain(escaped(t)) == t }
+    expect plain("a\\Nb\\x\\") == "a\nb\\x\\" and escaped("a\r\nb") == "a\\nb"
+}
+test "a weekly event over a change of the clocks" {
+    let b = try book_of(vevent(LESSON))
+    expect (try shown(b, "20260301T000000Z", "20260401T000000Z")) == "Piano, with Ada 20260302T230000Z 60, Piano, with Ada 20260309T220000Z 60, Piano, with Ada 20260316T220000Z 60, Piano, with Ada 20260323T220000Z 60, Piano, with Ada 20260330T220000Z 60"
+    // One that has begun already is there, and one that has just ended is not.
+    expect (try shown(b, "20260302T235959Z", "20260303T000000Z")) == "Piano, with Ada 20260302T230000Z 60"
+    expect (try shown(b, "20260303T000000Z", "20260303T010000Z")) == ""
+}
+test "whole days are the days of the person who looks" {
+    let b = try book_of(vevent("UID:1\nSUMMARY:Trip\nDTSTART;VALUE=DATE:20260307\nDTEND;VALUE=DATE:20260309") + vevent("UID:2\nSUMMARY:Day\nDTSTART;VALUE=DATE:20260310") + vevent("UID:3\nSUMMARY:Same\nDTSTART;VALUE=DATE:20260311\nDTEND;VALUE=DATE:20260311") + vevent("UID:4\nSUMMARY:Here\nDTSTART:20260312T090000\nDURATION:PT30M"))
+    // March 8th has 23 hours in Chicago.
+    expect (try shown(b, "20260301T000000Z", "20260401T000000Z")) == "Trip 20260307T060000Z 2820, Day 20260310T050000Z 1440, Same 20260311T050000Z 1440, Here 20260312T140000Z 30"
+}
+test "a day stays a day, and an hour an hour" {
+    let b = try book_of(vevent("UID:1\nSUMMARY:Nominal\nDTSTART;TZID=America/Chicago:20260307T120000\nDURATION:P1D") + vevent("UID:2\nSUMMARY:Exact\nDTSTART;TZID=America/Chicago:20260307T120000\nDURATION:PT24H"))
+    expect (try shown(b, "20260301T000000Z", "20260401T000000Z")) == "Nominal 20260307T180000Z 1380, Exact 20260307T180000Z 1440"
+}
+test "lengths" {
+    for t in [["P1W", "7 0"], ["P2DT3H4M5S", "2 11045"], ["PT90M", "0 5400"], ["+PT1H30S", "0 3630"], ["P0D", "0 0"]] {
+        let l = try read_length(t[0])
+        expect "{l.days} {l.seconds}" == t[1]
+    }
+    for t in ["", "P", "PT", "-PT1H", "P1H", "PT1D", "P1DT", "PT1M1H", "P1D1W", "PT1", "1H", "P1.5D", "PT1H1H", "P1WT1H", "P1W1D", "PT9999999999S"] {
+        let l = read_length(t) catch _ { Length { days: -1, seconds: 0 } }
+        expect l.days == -1
+    }
+}
+test "a changed occurrence" {
+    let moved = "UID:lesson\nSUMMARY:Moved\nRECURRENCE-ID;TZID=America/Chicago:20260309T170000\nDTSTART;TZID=America/Chicago:20260310T100000\nDTEND;TZID=America/Chicago:20260310T103000"
+    let off = "UID:lesson\nSUMMARY:Off\nSTATUS:CANCELLED\nRECURRENCE-ID:20260316T220000Z\nDTSTART;TZID=America/Chicago:20260316T170000\nDTEND;TZID=America/Chicago:20260316T180000"
+    for order in [vevent(LESSON) + vevent(moved) + vevent(off), vevent(off) + vevent(moved) + vevent(LESSON)] {
+        let b = try book_of(order)
+        expect b.problems.len == 0
+        expect (try shown(b, "20260308T000000Z", "20260324T000000Z")) == "Moved 20260310T150000Z 30, Off 20260316T220000Z 60, Piano, with Ada 20260323T220000Z 60"
+        // The old day is empty, and the moved one is found where it is now.
+        expect (try shown(b, "20260309T000000Z", "20260310T000000Z")) == ""
+        let o = (try b.between(try chicago(), try at("20260310T150000Z"), try at("20260310T150001Z"), 9)).occurrences[0]
+        expect o.key == try at("20260309T220000Z")
+        expect b.events[(try b.between(try chicago(), try at("20260316T220000Z"), try at("20260316T220001Z"), 9)).occurrences[0].event].cancelled
+    }
+    // An invitation to a single occurrence comes without the series.
+    expect (try shown(try book_of(vevent(moved)), "20260301T000000Z", "20260401T000000Z")) == "Moved 20260310T150000Z 30"
+}
+test "the newer of two counts" {
+    let old = "UID:1\nSUMMARY:Old\nSEQUENCE:1\nDTSTART:20260310T090000Z"
+    let new = "UID:1\nSUMMARY:New\nSEQUENCE:2\nDTSTART:20260310T100000Z"
+    for order in [vevent(old) + vevent(new), vevent(new) + vevent(old)] {
+        let b = try book_of(order)
+        expect b.events.len == 1 and b.events[0].title == "New" and b.problems.len == 1
+    }
+}
+test "what can not be read is named, and the rest is there" {
+    let b = try book_of(vevent("UID:bad\nDTSTART;TZID=Mars/Base:20260310T090000") + vevent("UID:1\nSUMMARY:Good\nDTSTART:20260310T090000Z"))
+    expect b.events.len == 1 and b.problems.len == 1 and b.problems[0].uid == "bad" and b.problems[0].why == "the time zone Mars/Base is not in the file"
+    // The program may know the zone.
+    let known = try read((try ical.parse("BEGIN:VCALENDAR\n" + vevent(LESSON) + "END:VCALENDAR"))[0], [try chicago()])
+    expect known.problems.len == 0 and known.events.len == 1
+    for t in [
+        ["DTSTART:20260310T090000Z", "it has no UID"],
+        ["UID:1", "it has no DTSTART"],
+        ["UID:1\nDTSTART:yesterday", "DTSTART: expected a date, or a date with a time"],
+        ["UID:1\nDTSTART:20260310T090000Z\nDTSTART:20260311T090000Z", "DTSTART is there twice"],
+        ["UID:1\nDTSTART;TZID=America/Chicago:20260310T090000Z", "DTSTART names a time zone and is in UTC"],
+        ["UID:1\nDTSTART;VALUE=DATE:20260310T090000Z", "DTSTART is not a DATE"],
+        ["UID:1\nDTSTART:20260310T090000Z\nDTEND:20260310T080000Z", "it ends before it starts"],
+        ["UID:1\nDTSTART:20260310T090000Z\nDTEND:20260310T100000", "DTEND is of another kind than DTSTART"],
+        ["UID:1\nDTSTART:20260310T090000Z\nDTEND:20260310T100000Z\nDURATION:PT1H", "it has both DTEND and DURATION"],
+        ["UID:1\nDTSTART;VALUE=DATE:20260310\nDURATION:PT1H", "a whole-day event can not last a part of a day"],
+        ["UID:1\nDTSTART:20260310T090000Z\nDURATION:P99999999D", "it lasts more than a hundred years"],
+        ["UID:1\nDTSTART:20260310T090000Z\nRRULE:FREQ=DAILY;UNTIL=20260312", "UNTIL is of another kind than DTSTART"],
+        ["UID:1\nDTSTART;TZID=America/Chicago:20260310T090000\nRRULE:FREQ=DAILY;UNTIL=20260312T090000", "UNTIL is of another kind than DTSTART"],
+        ["UID:1\nDTSTART:20260310T090000Z\nRDATE;VALUE=PERIOD:20260310T090000Z/PT1H", "RDATE is written as PERIOD, which this version does not know"],
+        ["UID:1\nDTSTART:20260310T090000Z\nEXDATE;VALUE=DATE:20260310", "EXDATE is of another kind than DTSTART"],
+        ["UID:1\nDTSTART:20260310T090000Z\nRECURRENCE-ID;RANGE=THISANDFUTURE:20260310T090000Z", "it changes this and all later occurrences, which this version can not do"],
+        ["UID:1\nDTSTART:20260310T090000Z\nRECURRENCE-ID:20260310T090000Z\nRRULE:FREQ=DAILY", "a changed single occurrence can not repeat"],
+        ["UID:1\nDTSTART:20260310T090000Z\nSEQUENCE:-1", "SEQUENCE is not a number"]
+    ] { expect trouble(t[0]) == t[1] }
+}
+test "a file comes back the same" {
+    let b = try book_of(vevent(LESSON) + "BEGIN:VTODO\nUID:t\nEND:VTODO\n" + vevent("UID:bad"))
+    let again = try read((try ical.parse(try b.source.text()))[0], [])
+    expect again.source == b.source and again.events == b.events
+}
+test "an event is added, changed and taken away" {
+    let now = try at("20260102T030405Z")
+    var b = try read(ical.Component { name: "VCALENDAR", properties: [simple("VERSION", "2.0")], components: [] }, [try chicago()])
+    let start = Time { at: try at("20260704T180000"), clock: recurrence.Clock.Floating, zone: "America/Chicago" }
+    var c = try new_event("party", "Party; with cake, and more", start, Time { at: start.at + 7200, clock: start.clock, zone: start.zone }, now)
+    b = try b.with(c)
+    // The file tells the zone now, once.
+    b = try b.with(try new_event("two", "", start, start, now))
+    expect b.source.components.len == 3 and b.source.components[0].name == "VTIMEZONE"
+    expect (try b.source.text()).contains("SUMMARY:Party\\; with cake\\, and more\r\n")
+    expect (try shown(try b.without("two"), "20260701T000000Z", "20260801T000000Z")) == "Party; with cake, and more 20260704T230000Z 120"
+    set_text(var c, "SUMMARY", "Party")
+    set_text(var c, "LOCATION", "Garden\nBegin: here")
+    try touch(var c, now + 60)
+    let changed = try b.with(c)
+    expect changed.source.components.len == 3 and changed.events[0].title == "Party" and changed.events[0].place == "Garden\nBegin: here" and changed.events[0].sequence == 1
+    // The old book is still there.
+    expect b.events[0].title == "Party; with cake, and more"
+    let gone = changed.without("nobody") catch _ { b }
+    expect gone == b
+    for bad in ["a\rb", "a\0b"] {
+        var odd = c
+        set_text(var odd, "SUMMARY", bad)
+        expect (b.with(odd) catch _ { b }) == b
+    }
+    let mars = b.with(try new_event("m", "x", Time { at: 0, clock: recurrence.Clock.Floating, zone: "Mars/Base" }, Time { at: 0, clock: recurrence.Clock.Floating, zone: "Mars/Base" }, now)) catch _ { b }
+    expect mars == b
+}
+test "one occurrence is changed or left out" {
+    let b = try book_of(vevent("{LESSON}\nBEGIN:VALARM\nTRIGGER:-PT10M\nEND:VALARM"))
+    let key = try at("20260309T220000Z")
+    var c = try b.single("lesson", key)
+    expect c.properties.any(fn(p) = p.name == "X-SEEN") and c.components.len == 1 and c.all("RRULE").len == 0
+    try set_times(var c, Time { at: try at("20260309T190000"), clock: recurrence.Clock.Floating, zone: "America/Chicago" }, Time { at: try at("20260309T200000"), clock: recurrence.Clock.Floating, zone: "America/Chicago" })
+    set_text(var c, "SUMMARY", "Later")
+    let moved = try b.with(c)
+    expect (try shown(moved, "20260308T000000Z", "20260317T000000Z")) == "Later 20260310T000000Z 60, Piano, with Ada 20260316T220000Z 60"
+    // Changing it again takes the same part of the file.
+    var d = try moved.single("lesson", key)
+    set_text(var d, "SUMMARY", "Again")
+    expect (try moved.with(d)).source.components.len == moved.source.components.len
+    let without = try moved.skipping("lesson", key, 0)
+    expect (try shown(without, "20260308T000000Z", "20260317T000000Z")) == "Piano, with Ada 20260316T220000Z 60" and without.source == (try b.skipping("lesson", key, 0)).source
+    let wrong = b.single("lesson", key + 1) catch e { simple_part(e) }
+    expect wrong.name == "the event does not happen then"
+    // A whole day, and the first day of a series.
+    let days = try book_of(vevent("UID:d\nSUMMARY:D\nDTSTART;VALUE=DATE:20260310\nRRULE:FREQ=DAILY;COUNT=3"))
+    let less = try days.skipping("d", try at("20260310"), 0)
+    expect (try less.source.text()).contains("EXDATE;VALUE=DATE:20260310\r\n") and (try shown(less, "20260301T000000Z", "20260401T000000Z")) == "D 20260311T050000Z 1440, D 20260312T050000Z 1440"
+}
+fn simple_part(name: Text) -> ical.Component = ical.Component { name: name, properties: [], components: [] }
+test "a question can never run without an end" {
+    // One event that is too much is named, and the other one is there.
+    let b = try book_of(vevent("UID:mad\nDTSTART:20260310T090000Z\nRRULE:FREQ=SECONDLY") + vevent("UID:1\nSUMMARY:Good\nDTSTART:20260310T090000Z"))
+    let v = try b.between(try chicago(), try at("20260310T000000Z"), try at("20260410T000000Z"), 100)
+    expect v.occurrences.len == 1 and v.problems == [Problem { uid: "mad", why: "there are more than 10000 starts" }]
+    // Each of these alone is allowed. Together they are too much.
+    var slow: List[Text] = []
+    for i in 0..300 { slow.push(vevent("UID:{i}\nDTSTART:00010101T000000Z\nRRULE:FREQ=DAILY;COUNT=999999;BYMONTH=2;BYMONTHDAY=30")) }
+    let c = try book_of(slow.join(""))
+    let why = try_between(c) catch e { e }
+    expect c.events.len == 300 and why == "this question takes too much work"
+}
+fn try_between(b: Book) -> Text! = "{(try b.between(try chicago(), try at("20260310T000000Z"), try at("20260410T000000Z"), 100)).occurrences.len}"

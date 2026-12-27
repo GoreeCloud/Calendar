@@ -1,6 +1,6 @@
 # Core foundation
 
-Internal document revision: rev.2. External version: 0.1.0. Last edited: 2026-12-26T18:41:17+00:00.
+Internal document revision: rev.3. External version: 0.1.0. Last edited: 2026-12-27T14:30:17+00:00.
 
 What the Calendar core does today, how it behaves and what it leaves to others. Everything here is original Codi code. No third-party source is imported.
 
@@ -10,7 +10,8 @@ What the Calendar core does today, how it behaves and what it leaves to others. 
 | `engine/recurrence.codi` | Times and repeating events |
 | `engine/ical.codi` | The outer form of an iCalendar file: lines, parameters and parts |
 | `engine/zone.codi` | Time zones, and the starts of an event in one |
-| `engine/expand.codi`, `engine/zones.codi` | Small programs for the tests: they answer one question on each line |
+| `engine/event.codi` | The events in a file, when they happen, and changing them |
+| `engine/expand.codi`, `engine/zones.codi`, `engine/events.codi` | Small programs for the tests: they answer one question on each line |
 
 The compiler is Codi 0.0.32 at commit `1f050263a2e5f610f72a16bbd9b139dda830c873`. CI builds it from source.
 
@@ -60,8 +61,20 @@ The engine reads the value of an RRULE and lists the starts of an event in a win
 - **Refused:** zones without a name or parts, changes that are not in local time, distances from UTC that do not exist, and rules that are not yearly.
 - **Bounded:** 2,000 parts, 60 rules and 10,000 changes. A rule that found nothing for a hundred years is an error.
 
+## Events
+
+`engine/event.codi` reads the events in a calendar file and says when they happen for a person in a given zone.
+
+- **The file stays the truth.** An event is changed in its own part of the file. What Calendar does not know, such as another program's reminders, is still there afterwards.
+- **Nothing disappears in silence.** An event that can't be read is named with the reason, such as "the time zone Mars/Base is not in the file". The others work.
+- **Series and single occurrences:** a changed occurrence takes the place of the old one, also when it was moved or cancelled. If an event is there twice, the one with the higher SEQUENCE counts, and that is reported.
+- **Whole days and times without a zone** are those of the person who looks. A whole day can have 23 or 25 hours.
+- **Lengths** follow RFC 5545. With an end (DTEND), every occurrence takes exactly the same time. With a length in days (DURATION), a day stays a day when the clocks change.
+- **Changing:** add, change and remove an event, change one occurrence, or leave one out. Each change gives a new calendar and keeps the old one, so it can be undone. An event that could not be saved and read back the same is refused.
+- **Bounded:** 50,000 events in a file, 10,000 occurrences of one event and 100,000 of all in one question. Each event has a limit on work, and all share one too. An event that is too much, such as one that repeats every second, is named, and the others are shown.
+
 ## Not built
 
-The meaning of an event in a file, a changed single occurrence (RECURRENCE-ID), RDATE with a period, storage, DAV, reservations and screens. A zone that is known only by its name can't be used yet: Codi has no time zone database ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)). A local time is never quietly treated as UTC.
+Changing this and all later occurrences, reminders and guests, RDATE with a period, storage, DAV, reservations and screens. A zone that is known only by its name can't be used yet: Codi has no time zone database ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)). A local time is never quietly treated as UTC.
 
 [Testing](TESTING.md) says how all of this is checked.
