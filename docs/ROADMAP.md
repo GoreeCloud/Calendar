@@ -1,8 +1,8 @@
 # Roadmap
 
-Internal document revision: rev.2. External version: 0.1.0. Last edited: 2026-12-26T18:41:17+00:00.
+Internal document revision: rev.3. External version: 0.1.0. Last edited: 2026-12-27T14:30:17+00:00.
 
-**Now:** phase 1. Dates, free time, repeating events, time zones and the outer form of iCalendar files are in the core. Next are the events in those files, and changed single occurrences.
+**Now:** phase 1. Dates, free time, repeating events, time zones, iCalendar files and their events are in the core. Next are changing this and all later occurrences, reminders, and storage on the device.
 
 **Phase 0 is not closed:** the review of outside projects and their rights, and the contracts with DAV, are still open.
 
