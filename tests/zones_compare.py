@@ -25,6 +25,9 @@ RULES = {
     "Australia/Lord_Howe": (2009, [("STANDARD", 4, "1SU", "020000", 660, 630), ("DAYLIGHT", 10, "1SU", "020000", 630, 660)]),
     "America/Havana": (2014, [("DAYLIGHT", 3, "2SU", "000000", -300, -240), ("STANDARD", 11, "1SU", "010000", -240, -300)]),
 }
+# A rule that stops for a while: the last year before the pause and the first year after it.
+# Cuba keeps its summer clock from March 2026 to November 2027 (IANA 2026f).
+PAUSES = {("America/Havana", "STANDARD"): (2025, 2027), ("America/Havana", "DAYLIGHT"): (2026, 2028)}
 
 
 def text(moment, end=""):
@@ -78,12 +81,22 @@ def dated(name, zone, found):
 def ruled(name):
     since, rules = RULES[name]
     parts = []
-    for kind, month, day, time, was, now in rules:
-        nth, days = int(day[:-2]), [datetime(since, month, 1) + timedelta(days=n) for n in range(31)]
-        sundays = [d for d in days if d.month == month and d.weekday() == 6]
-        start = sundays[nth - 1 if nth > 0 else nth]
+
+    def sunday(year, month, day):
+        nth, days = int(day[:-2]), [datetime(year, month, 1) + timedelta(days=n) for n in range(31)]
+        return [d for d in days if d.month == month and d.weekday() == 6][nth - 1 if nth > 0 else nth]
+
+    runs = []
+    for rule in rules:
+        last, again = PAUSES.get((name, rule[0]), (None, None))
+        runs += [(since, last, rule)] + ([(again, None, rule)] if last else [])
+    for first, last, (kind, month, day, time, was, now) in runs:
+        start, until = sunday(first, month, day), ""
+        if last:
+            wall = datetime.strptime(f"{sunday(last, month, day):%Y%m%d}{time}", "%Y%m%d%H%M%S")
+            until = f";UNTIL={text(wall - timedelta(minutes=was), 'Z')}"
         parts += [f"BEGIN:{kind}", f"DTSTART:{start:%Y%m%d}T{time}", f"TZOFFSETFROM:{distance(was * 60)}", f"TZOFFSETTO:{distance(now * 60)}",
-                  f"RRULE:FREQ=YEARLY;BYMONTH={month};BYDAY={day}", f"END:{kind}"]
+                  f"RRULE:FREQ=YEARLY;BYMONTH={month};BYDAY={day}{until}", f"END:{kind}"]
     return component(name + "/rules", parts)
 
 

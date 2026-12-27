@@ -1,6 +1,6 @@
 # Changelogs
 
-Internal document revision: rev.3. External version: 0.1.0. Last edited: 2026-12-27T14:30:17+00:00.
+Internal document revision: rev.3. External version: 0.1.0. Last edited: 2026-12-27T14:50:11+00:00.
 
 There is no application release yet. These are changes to the source.
 
@@ -8,6 +8,7 @@ There is no application release yet. These are changes to the source.
 
 - **Events:** read from calendar files, found in a stretch of time, added, changed and removed. One occurrence of a series can be changed or left out.
 - **Speed:** a time zone is worked out once for a file, and yearly rules look only at the months they name.
+- **Time zone test corrected:** the test's own rule for Cuba missed that the clock change of November 2026 was cancelled. The time zone code was right and did not change.
 - **Security reports** now go to GoreeCloud Support.
 
 ## 2026-12-26
