@@ -1,6 +1,6 @@
 # Core foundation
 
-Internal document revision: rev.3. External version: 0.1.0. Last edited: 2026-12-27T14:30:17+00:00.
+Internal document revision: rev.4. External version: 0.1.0. Last edited: 2026-12-29T00:54:57+00:00.
 
 What the Calendar core does today, how it behaves and what it leaves to others. Everything here is original Codi code. No third-party source is imported.
 
@@ -78,3 +78,7 @@ The engine reads the value of an RRULE and lists the starts of an event in a win
 Changing this and all later occurrences, reminders and guests, RDATE with a period, storage, DAV, reservations and screens. A zone that is known only by its name can't be used yet: Codi has no time zone database ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)). A local time is never quietly treated as UTC.
 
 [Testing](TESTING.md) says how all of this is checked.
+
+## Availability projection
+
+The branch adds `Book.free_times`, which projects only UTC half-open free intervals from actual event occurrences, excluding cancelled, transparent and zero-length events. Any unreadable book or incomplete expansion refuses availability with a generic error. The caller must authorize access, establish snapshot completeness and never treat an error as free time. No server endpoint or booking transaction is added. Local Codi event tests include overlap, privacy, truncation and malformed input; pinned CI must still qualify the exact revision.
