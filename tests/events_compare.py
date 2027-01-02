@@ -139,7 +139,7 @@ def make(count, seed, path):
             file.write(text.replace(zones, "@ZONES\n") + f"==== {viewer} {stamp(begin)}Z {stamp(end)}Z\n>>>> {shown}\n")
 
 
-def check(path, program):
+def check(path, program, column=1, what="occurrences"):
     zones = "".join(ruled(p).replace("/rules", "") + "\n" for p in PLACES)
     asked, wanted = [], []
     for text in Path(path).read_text(encoding="ascii").splitlines():
@@ -153,12 +153,12 @@ def check(path, program):
     assert wanted and len(answers) == len(wanted), f"{len(wanted)} calendars, {len(answers)} answers"
     wrong = 0
     for n, (want, got) in enumerate(zip(wanted, answers)):
-        starts = [g.split("/")[1] for g in got if g.count("/") == 2]
+        starts = [g.split("/")[column] for g in got if g.count("/") == 2]
         if sorted(got) != want or starts != sorted(starts):
             wrong += 1
             if wrong <= 6:
                 print(f"DIFFERENT calendar {n}\n  only expected {sorted(set(want) - set(got))}\n  only answered {sorted(set(got) - set(want))}")
-    print(f"{len(wanted) - wrong} of {len(wanted)} calendars agree, with {sum(map(len, wanted))} occurrences")
+    print(f"{len(wanted) - wrong} of {len(wanted)} calendars agree, with {sum(map(len, wanted))} {what}")
     return 1 if wrong else 0
 
 

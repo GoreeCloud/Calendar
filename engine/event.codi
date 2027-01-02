@@ -402,6 +402,165 @@ fn happenings(b: Book, index: Int, here: zone.Table, from: Int, to: Int, var bud
     return out
 }
 
+// Reminders (VALARM, RFC 5545 section 3.6.6).
+
+// When somebody wants to be reminded, and of what. `at` is a moment in UTC. `kind` is DISPLAY, AUDIO or EMAIL.
+pub struct Reminder { pub event: Int, pub key: Int, pub start: Int, pub at: Int, pub kind: Text, pub text: Text }
+// `reminders` are in order. `problems` names the events whose reminders could not be worked out.
+pub struct Reminders { pub reminders: List[Reminder], pub problems: List[Problem] }
+// A reminder as the file tells it: at a fixed moment, or some days and seconds after the start or the end. Mostly these
+// are less than nothing. It can come `again` a few times. What came up to `seen` has been dismissed already (RFC 9074).
+struct Alarm { fixed: Int?, days: Int, seconds: Int, from_end: Bool, again: Int, every: Int, seen: Int?, kind: Text, text: Text }
+const MOST_ALARMS = 100
+const MOST_AGAIN = 50
+
+// Gives nothing for a kind that is not known, because RFC 5545 says that those are left alone.
+fn read_alarm(c: ical.Component) -> Alarm?! {
+    let kind = ical.capitals((try (try c.one("ACTION")).or_fail("a reminder has no ACTION")).value)
+    if not ["DISPLAY", "AUDIO", "EMAIL"].contains(kind) { return Option.None }
+    let when = try (try c.one("TRIGGER")).or_fail("a reminder has no TRIGGER")
+    var a = Alarm { fixed: Option.None, days: 0, seconds: 0, from_end: false, again: 0, every: 0, seen: Option.None, kind: kind, text: try text_of(c, "DESCRIPTION") }
+    let value = ical.capitals(when.param("VALUE").otherwise("DURATION"))
+    if value == "DATE-TIME" {
+        let m = recurrence.parse_moment(when.value) catch _ { fail "the moment of a reminder can not be read" }
+        if m.clock != recurrence.Clock.Utc { fail "the moment of a reminder is not in UTC" }
+        a.fixed = Option.Some(m.at)
+    } else {
+        if value != "DURATION" { fail "the TRIGGER of a reminder is written as {value}" }
+        let back = when.value.starts_with("-")
+        let l = read_length(if back { when.value.slice(1, when.value.len) } else { when.value }) catch _ { fail "the TRIGGER of a reminder is not a length such as -PT15M" }
+        a.days = if back { 0 - l.days } else { l.days }
+        a.seconds = if back { 0 - l.seconds } else { l.seconds }
+        let related = ical.capitals(when.param("RELATED").otherwise("START"))
+        if related != "START" and related != "END" { fail "a reminder belongs to neither the start nor the end" }
+        a.from_end = related == "END"
+    }
+    match try c.one("REPEAT") {
+        Some(p) => {
+            let n = p.value.parse_int() catch _ { fail "REPEAT is not a number" }
+            if n < 0 or n > MOST_AGAIN { fail "a reminder comes again more than {MOST_AGAIN} times" }
+            if n > 0 {
+                let l = try read_length((try (try c.one("DURATION")).or_fail("a reminder comes again, and does not say when")).value)
+                a.again = n
+                a.every = l.days * DAY + l.seconds
+                if a.every < 1 { fail "a reminder comes again, and does not say when" }
+            }
+        },
+        None => {}
+    }
+    match try c.one("ACKNOWLEDGED") {
+        Some(p) => { a.seen = Option.Some((try recurrence.parse_moment(p.value)).at) },
+        None => {}
+    }
+    return Option.Some(a)
+}
+// All reminders from one moment to another, also of events that are outside of that time. Cancelled events remind nobody.
+pub fn Book.reminders(b: Book, viewer: zone.Zone, from: Int, to: Int, most: Int) -> Reminders! {
+    if from >= to { fail "the time to look at is empty" }
+    if most < 1 or most > MOST_RESULTS { fail "ask for 1 to {MOST_RESULTS} reminders" }
+    var budget = MOST_COST
+    let here = try viewer.table(var budget)
+    var out: List[Reminder] = []
+    var problems: List[Problem] = []
+    for s in b.series {
+        var members = s.changes
+        if s.main >= 0 { members.push(s.main) }
+        for i in members {
+            if not b.events[i].cancelled {
+                let found = reminders_of(b, s, i, here, from, to, var budget, var problems) catch why {
+                    if budget < 0 { fail why }
+                    problems.push(Problem { uid: s.uid, why: why })
+                    []
+                }
+                for r in found { out.push(r) }
+            }
+        }
+        if out.len > most { fail "there are more than {most} reminders" }
+    }
+    return Reminders { reminders: out.sorted_by(fn(x, y) = x.at < y.at or (x.at == y.at and (x.start < y.start or (x.start == y.start and x.event < y.event)))), problems: problems }
+}
+fn reminders_of(b: Book, s: Series, index: Int, here: zone.Table, from: Int, to: Int, var budget: Int, var problems: List[Problem]) -> List[Reminder]! {
+    let e = b.events[index]
+    let parts = e.source.components.filter(fn(c) = c.name == "VALARM")
+    if parts.len > MOST_ALARMS { fail "it has more than {MOST_ALARMS} reminders" }
+    var out: List[Reminder] = []
+    for part in parts {
+        match read_alarm(part) catch why {
+            problems.push(Problem { uid: e.uid, why: why })
+            Option.None
+        } {
+            Some(a) => {
+                for r in try alarm_times(b, s, index, a, here, from, to, var budget) {
+                    let dismissed = match a.seen { Some(seen) => r.at <= seen, None => false }
+                    if r.at >= from and r.at < to and not dismissed { out.push(r) }
+                }
+            },
+            None => {}
+        }
+    }
+    return out
+}
+fn alarm_times(b: Book, s: Series, index: Int, a: Alarm, here: zone.Table, from: Int, to: Int, var budget: Int) -> List[Reminder]! {
+    let e = b.events[index]
+    let late = a.again * a.every
+    var out: List[Reminder] = []
+    match a.fixed {
+        Some(at) => {
+            let start = try moment_of(e.start, b.tables, var budget)
+            for k in 0..(a.again + 1) { out.push(Reminder { event: index, key: if e.original.is_some() { e.key } else { start }, start: start, at: at + k * a.every, kind: a.kind, text: a.text }) }
+            return out
+        },
+        None => {}
+    }
+    // The occurrences that such a reminder can belong to, with room for clocks that change.
+    let off = a.days * DAY + a.seconds + (if a.from_end { e.days * DAY + e.seconds } else { 0 })
+    if budget < 0 { fail "this question takes too much work" }
+    let share = if budget < recurrence.MOST_WORK { budget } else { recurrence.MOST_WORK }
+    var own = share
+    let found = happenings(b, index, here, from - off - late - 2 * DAY, to - off + 2 * DAY, var own) catch why {
+        budget -= share - own
+        fail why
+    }
+    budget -= share - own
+    let table = if e.start.zone != "" { try b.tables.get(e.start.zone).or_fail("the time zone {e.start.zone} is not in the file") } else { here }
+    for o in found {
+        if index != s.main or not is_changed(b, s, o.key) {
+            let base = if a.from_end { o.finish } else { o.start }
+            var at = base
+            // A day before is the same hour of the day before, also when the clocks change in between.
+            if a.days != 0 { at = if e.start.zone == "" and e.start.clock == recurrence.Clock.Utc { base + a.days * DAY } else { (try table.answer(base + (try table.zone.ahead(base)) + a.days * DAY, var budget)).at } }
+            for k in 0..(a.again + 1) { out.push(Reminder { event: index, key: o.key, start: o.start, at: at + a.seconds + k * a.every, kind: a.kind, text: a.text }) }
+        }
+    }
+    return out
+}
+// Keeps the reminders at a fixed moment that `wanted` says yes to. Those that belong to the start or the end all stay.
+fn keep_fixed(var c: ical.Component, wanted: fn(Int) -> Bool) {
+    var out: List[ical.Component] = []
+    for part in c.components {
+        let a = if part.name == "VALARM" { read_alarm(part) catch _ { Option.None } } else { Option.None }
+        let fixed = match a { Some(x) => x.fixed, None => Option.None }
+        let keep = match fixed { Some(at) => wanted(at), None => true }
+        if keep { out.push(part) }
+    }
+    c.components = out
+}
+// Takes the reminders of an event away and gives it these: seconds before the start, and what to say. Another program's
+// reminder of a kind that is not known stays.
+pub fn set_reminders(var c: ical.Component, before: List[Int], text: Text) -> ! {
+    if before.len > MOST_ALARMS { fail "there are too many reminders" }
+    var out: List[ical.Component] = []
+    for part in c.components {
+        let kind = ical.capitals((part.all("ACTION").first()).otherwise(simple("", "")).value)
+        if part.name != "VALARM" or not ["DISPLAY", "AUDIO", "EMAIL"].contains(kind) { out.push(part) }
+    }
+    for n in before {
+        if n < 0 or n > 366 * DAY { fail "a reminder comes up to a year before" }
+        out.push(ical.Component { name: "VALARM", properties: [simple("ACTION", "DISPLAY"), simple("TRIGGER", if n == 0 { "PT0S" } else { "-" + length_text(n / DAY, n % DAY) }), simple("DESCRIPTION", escaped(text))], components: [] })
+    }
+    c.components = out
+}
+
 // Changing a calendar. Every change gives a new book and leaves the old one alone, so it can be undone.
 
 // Writes a time as a property.
@@ -518,6 +677,8 @@ pub fn Book.single(b: Book, uid: Text, key: Int) -> ical.Component! {
     drop(var c, ["RRULE", "RDATE", "EXDATE", "DTEND", "DURATION"])
     put(var c, try written("RECURRENCE-ID", t))
     put(var c, try written("DTSTART", t))
+    // A reminder at a fixed moment belongs to the whole series, and would come twice.
+    keep_fixed(var c, fn(_) = false)
     // The length is told, not the end, because that is the same in every zone.
     if end.len > 0 or e.source.all("DURATION").len > 0 { put(var c, simple("DURATION", length_text(e.days, e.seconds))) }
     return c
@@ -773,6 +934,7 @@ pub fn Book.cut(b: Book, uid: Text, key: Int, fresh: Text, now: Int) -> Book! {
         put(var old, simple("RRULE", with_part(with_part(rule, "COUNT", ""), "UNTIL", try (recurrence.Moment { at: last, clock: clock }).text())))
     }
     try keep_dates(b, var old, fn(t) = t < key)
+    keep_fixed(var old, fn(t) = t < key)
     try touch(var old, now)
     file.components[e.index] = old
     if fresh != "" {
@@ -794,6 +956,7 @@ pub fn Book.cut(b: Book, uid: Text, key: Int, fresh: Text, now: Int) -> Book! {
         if count != "" { put(var rest, simple("RRULE", with_part(rule, "COUNT", "{(try count.parse_int()) - before}"))) }
         // In a series of single dates, the first one is DTSTART and is not named again.
         try keep_dates(b, var rest, fn(t) = t > key or (t == key and rule != ""))
+        keep_fixed(var rest, fn(t) = t >= key)
         file.components.push(rest)
     }
     var gone: List[Int] = []
@@ -1203,4 +1366,76 @@ test "an event goes to another calendar" {
     let key = try at("20260309T220000Z")
     let d = try b.apart("lesson", key, "alone", 0)
     expect (try walls(d)) == (try walls(b)) and d.events.any(fn(e) = e.uid == "alone" and not e.repeats and e.place == "Room 1; upstairs")
+}
+
+fn alarm(lines: Text) -> Text = "\nBEGIN:VALARM\n{lines}\nEND:VALARM"
+// What somebody is reminded of, and when.
+fn reminded(b: Book, from: Text, to: Text) -> Text! {
+    let all = try b.reminders(try chicago(), try at(from), try at(to), 100)
+    var out: List[Text] = []
+    for p in all.problems { out.push("{p.uid}: {p.why}") }
+    for r in all.reminders { out.push("{b.events[r.event].title} {try utc(r.at)} {r.text}") }
+    return out.join(", ")
+}
+const TEN = "ACTION:DISPLAY\nTRIGGER:-PT10M\nDESCRIPTION:ten"
+test "a reminder comes before each occurrence, also over a change of the clocks" {
+    let b = try book_of(vevent(PLAIN + "RRULE:FREQ=WEEKLY;COUNT=3" + alarm("ACTION:DISPLAY\nTRIGGER:-P1D\nDESCRIPTION:day") + alarm("ACTION:audio\nTRIGGER;RELATED=END:PT5M")))
+    // On March 8th the clocks go forward. The day before at the same hour is March 8th at 17:00.
+    expect (try reminded(b, "20260301T000000Z", "20260318T000000Z")) == "Same 20260301T230000Z day, Same 20260303T000500Z , Same 20260308T220000Z day, Same 20260309T230500Z , Same 20260315T220000Z day, Same 20260316T230500Z "
+    // From the first moment on, and not at the last one.
+    expect (try reminded(b, "20260301T230000Z", "20260303T000500Z")) == "Same 20260301T230000Z day" and (try reminded(b, "20260301T230001Z", "20260303T000500Z")) == ""
+}
+test "a moved occurrence reminds at its own time, and a cancelled one does not" {
+    let moved = "UID:s\nSUMMARY:Moved\nRECURRENCE-ID;TZID=America/Chicago:20260309T170000\nDTSTART;TZID=America/Chicago:20260310T100000\nDTEND;TZID=America/Chicago:20260310T103000"
+    let off = "UID:s\nSUMMARY:Off\nSTATUS:CANCELLED\nRECURRENCE-ID;TZID=America/Chicago:20260316T170000\nDTSTART;TZID=America/Chicago:20260316T170000"
+    let b = try book_of(vevent(PLAIN + "RRULE:FREQ=WEEKLY;COUNT=4" + alarm(TEN)) + vevent(moved + alarm(TEN)) + vevent(off + alarm(TEN)))
+    expect (try reminded(b, "20260303T000000Z", "20260401T000000Z")) == "Moved 20260310T145000Z ten, Same 20260323T215000Z ten"
+}
+test "whole days, repeated reminders, and those that were dismissed" {
+    let b = try book_of(vevent("UID:1\nSUMMARY:Trip\nDTSTART;VALUE=DATE:20260310" + alarm("ACTION:DISPLAY\nTRIGGER:-PT15H\nREPEAT:2\nDURATION:PT30M")) + vevent(PLAIN + "RRULE:FREQ=DAILY;COUNT=3" + alarm("{TEN}\nACKNOWLEDGED:20260303T225000Z")))
+    expect (try reminded(b, "20260301T000000Z", "20260401T000000Z")) == "Same 20260304T225000Z ten, Trip 20260309T140000Z , Trip 20260309T143000Z , Trip 20260309T150000Z "
+}
+test "a reminder at a fixed moment comes once" {
+    let fixed = alarm("ACTION:DISPLAY\nTRIGGER;VALUE=DATE-TIME:20260315T120000Z\nDESCRIPTION:once")
+    let b = try book_of(vevent(PLAIN + "RRULE:FREQ=WEEKLY;COUNT=5" + fixed))
+    let once = "Same 20260315T120000Z once"
+    expect (try reminded(b, "20260301T000000Z", "20260401T000000Z")) == once
+    expect (try reminded(try b.with(try b.single("s", try at("20260309T220000Z"))), "20260301T000000Z", "20260401T000000Z")) == once
+    for key in ["20260309T220000Z", "20260316T220000Z"] { expect (try reminded(try b.cut("s", try at(key), "new", 0), "20260301T000000Z", "20260401T000000Z")) == once }
+}
+test "a reminder that can not be read is named, and the others come" {
+    for t in [
+        ["TRIGGER:-PT5M", "a reminder has no ACTION"],
+        ["ACTION:DISPLAY", "a reminder has no TRIGGER"],
+        ["ACTION:DISPLAY\nTRIGGER:soon", "the TRIGGER of a reminder is not a length such as -PT15M"],
+        ["ACTION:DISPLAY\nTRIGGER:--PT5M", "the TRIGGER of a reminder is not a length such as -PT15M"],
+        ["ACTION:DISPLAY\nTRIGGER;VALUE=DATE-TIME:20260315T120000", "the moment of a reminder is not in UTC"],
+        ["ACTION:DISPLAY\nTRIGGER;VALUE=PERIOD:x", "the TRIGGER of a reminder is written as PERIOD"],
+        ["ACTION:DISPLAY\nTRIGGER;RELATED=LUNCH:-PT5M", "a reminder belongs to neither the start nor the end"],
+        ["ACTION:DISPLAY\nTRIGGER:-PT5M\nREPEAT:3", "a reminder comes again, and does not say when"],
+        ["ACTION:DISPLAY\nTRIGGER:-PT5M\nREPEAT:3\nDURATION:PT0S", "a reminder comes again, and does not say when"],
+        ["ACTION:DISPLAY\nTRIGGER:-PT5M\nREPEAT:999999\nDURATION:PT1S", "a reminder comes again more than 50 times"]
+    ] {
+        let b = try book_of(vevent(PLAIN + "X-A:b" + alarm(t[0]) + alarm(TEN)))
+        expect (try reminded(b, "20260301T000000Z", "20260401T000000Z")) == "s: {t[1]}, Same 20260302T225000Z ten"
+    }
+    // A kind that is not known is left alone, as the standard says.
+    expect (try reminded(try book_of(vevent(PLAIN + "X-A:b" + alarm("ACTION:X-LAMP\nTRIGGER:-PT5M"))), "20260301T000000Z", "20260401T000000Z")) == ""
+    let many = b_second() catch why { simple_book(why) }
+    expect (many.reminders(try chicago(), try at("20260301T000000Z"), try at("20270401T000000Z"), 10000) catch _ { Reminders { reminders: [], problems: [] } }).problems.len == 1
+}
+fn b_second() -> Book! = try book_of(vevent(PLAIN + "RRULE:FREQ=SECONDLY" + alarm(TEN)))
+test "reminders are set, and what is not known stays" {
+    let b = try book_of(vevent(PLAIN + "X-A:b" + alarm(TEN) + alarm("ACTION:X-LAMP\nTRIGGER:-PT5M")))
+    var c = b.events[0].source
+    try set_reminders(var c, [0, 1800, 90000], "Same")
+    let d = try b.with(c)
+    expect (try reminded(d, "20260301T000000Z", "20260401T000000Z")) == "Same 20260301T220000Z Same, Same 20260302T223000Z Same, Same 20260302T230000Z Same"
+    expect c.components.len == 4 and (try d.source.text()).contains("ACTION:X-LAMP")
+    let why = refusing(var c, [0 - 5])
+    expect why == "a reminder comes up to a year before" and c.components.len == 4
+}
+fn refusing(var c: ical.Component, before: List[Int]) -> Text {
+    set_reminders(var c, before, "x") catch why { return why }
+    return ""
 }
