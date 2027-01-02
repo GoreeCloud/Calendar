@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// A calendar on a device, and what still has to be sent to the server.
+//
+// This part has no permissions. It keeps no file and opens no connection: it says what should be asked of the server, and
+// takes what the server answered. The program around it asks, and keeps what `row` gives in its own storage. Before it
+// asks, it has to call `going` and save, so that after a crash nothing is sent twice and nothing is forgotten.
+//
+// Each event is a file of its own on the server, as in CalDAV (RFC 4791), with an `etag` that changes with every change.
+// A change is only ever sent on the condition that the server still has the version that it was made from. So a change of
+// somebody else is never overwritten. If both changed the event, both changes are joined (merge.codi), or the person is
+// asked.
+use ical
+use merge
+use std.json
+
+// `known` is what the server had when it was last asked, and `mine` is what is on this device. Nothing means that there is
+// no such event. `check` says that the server has to be asked first, because it is not certain what it has.
+// `refused` says why the server or this program can not take the event.
+struct Item {
+    href: Text, uid: Text, etag: Text, known: Text?, mine: Text?,
+    // What is on its way: a version, or that it is deleted.
+    sent: Text?, deleting: Bool, check: Bool, refused: Text, clash: Clash?
+}
+// What the server has instead, while a person decides. `theirs` is nothing if it was deleted there.
+struct Clash { theirs: Text?, etag: Text, about: List[Text] }
+pub struct Sync { items: List[Item], places: Map[Text, Int], touched: List[Text], marked: Set[Text] }
+
+const MOST_ITEMS = 50000
+const HEAD = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//GoreeCloud//Calendar//EN\r\n"
+const FOOT = "END:VCALENDAR\r\n"
+// When more than this many events, and more than half of all, seem to be gone at once, something else is wrong.
+const MANY = 10
+
+export fn Sync.new() -> Sync = Sync { items: [], places: Map.new(), touched: [], marked: Set.new() }
+
+// The whole calendar of this device in one file.
+export fn Sync.file(s: Sync) -> Text! {
+    var zones: List[ical.Component] = []
+    var names: List[Text] = []
+    var events: List[ical.Component] = []
+    for i in s.items {
+        match i.mine {
+            Some(text) => {
+                for c in (try ical.parse(text))[0].components {
+                    if c.name == "VTIMEZONE" {
+                        let id = value_of(c, "TZID")
+                        if not names.contains(id) {
+                            names.push(id)
+                            zones.push(c)
+                        }
+                    } else { events.push(c) }
+                }
+            },
+            None => {}
+        }
+    }
+    var out = (try ical.parse(HEAD + FOOT))[0]
+    for z in zones { out.components.push(z) }
+    for e in events { out.components.push(e) }
+    return try out.text()
+}
+// Takes what somebody changed on this device. `before` is the calendar that they looked at, as `file` gave it, and `after` is
+// what it is now. Each event that is new, different or gone becomes a change that waits to be sent. Gives how many. If the
+// server has changed the same event in between, both changes are joined, or nothing is taken and this fails.
+export fn Sync.take(var s: Sync, before: Text, after: Text) -> Int! {
+    let old = try events_of(before)
+    let new = try events_of(after)
+    var uids: Map[Text, Int] = Map.new()
+    var twice: Set[Text] = Set.new()
+    for i in 0..s.items.len {
+        if uids.has(s.items[i].uid) { twice.add(s.items[i].uid) }
+        uids.set(s.items[i].uid, i)
+    }
+    // First everything is worked out, and only then something is changed, so a fault leaves all as it was.
+    var places: List[Int] = []
+    var names: List[Text] = []
+    var values: List[Text?] = []
+    for uid in both_orders(old, new) {
+        let was = old.events.get(uid)
+        let is = new.events.get(uid)
+        if not alike(was, is) {
+            if twice.has(uid) { fail "the event {uid} is there twice on the server" }
+            let at = uids.get(uid).otherwise(-1)
+            let here: Text? = if at < 0 { Option.None } else { s.items[at].mine }
+            var value = is
+            if not alike(here, was) and not alike(here, is) {
+                let stale = "this event was changed in between: {uid}"
+                let m = merge.merge(Option.Some(try read(try was.or_fail(stale))), try read(try is.or_fail(stale)), try read(try here.or_fail(stale)))
+                if m.clashes.len > 0 { fail stale }
+                value = Option.Some(try m.file.text())
+            }
+            places.push(at)
+            names.push(uid)
+            values.push(value)
+        }
+    }
+    if s.items.len + names.len > MOST_ITEMS * 2 { fail "there are too many events" }
+    for n in 0..names.len {
+        if places[n] < 0 {
+            if values[n].is_some() { s.fresh(names[n], values[n]) }
+        } else {
+            let at = places[n]
+            s.items[at].mine = values[n]
+            s.items[at].refused = ""
+            match s.items[at].clash {
+                // They agree after all.
+                Some(c) => {
+                    if alike(c.theirs, values[n]) {
+                        s.items[at].known = c.theirs
+                        s.items[at].etag = c.etag
+                        s.items[at].clash = Option.None
+                    }
+                },
+                None => {}
+            }
+            s.touch(s.items[at].href)
+        }
+    }
+    s.tidy()
+    return names.len
+}
+fn Sync.fresh(var s: Sync, uid: Text, mine: Text?) {
+    // The server may have a file with that name already, and nobody has looked into it yet. It is most likely the same event.
+    let there = s.places.get("{plain_name(uid)}.ics").otherwise(-1)
+    if there >= 0 and s.items[there].uid == "" {
+        s.items[there].uid = uid
+        s.items[there].mine = mine
+        s.touch(s.items[there].href)
+        return
+    }
+    let href = s.free_place(uid)
+    s.places.set(href, s.items.len)
+    s.items.push(Item { href: href, uid: uid, etag: "", known: Option.None, mine: mine, sent: Option.None, deleting: false, check: false, refused: "", clash: Option.None })
+    s.touch(href)
+}
+fn read(text: Text) -> ical.Component! {
+    let parts = try ical.parse(text)
+    if parts.len != 1 or parts[0].name != "VCALENDAR" { fail "this is not one calendar" }
+    return parts[0]
+}
+// The events of a calendar, each as a file of its own.
+struct Events { order: List[Text], events: Map[Text, Text] }
+fn events_of(file: Text) -> Events! {
+    var out = Events { order: [], events: Map.new() }
+    if file == "" { return out }
+    let c = try read(file)
+    var groups: Map[Text, List[ical.Component]] = Map.new()
+    for x in c.components {
+        if x.name != "VTIMEZONE" {
+            let uid = value_of(x, "UID")
+            if uid == "" { fail "an event has no UID" }
+            var list = groups.get(uid).otherwise([])
+            if list.len == 0 { out.order.push(uid) }
+            list.push(x)
+            groups.set(uid, list)
+        }
+    }
+    let zones = c.components.filter(fn(x) = x.name == "VTIMEZONE")
+    var events: Map[Text, Text] = Map.new()
+    for uid in out.order { events.set(uid, try alone(zones, groups.get(uid).otherwise([]))) }
+    return Events { order: out.order, events: events }
+}
+fn both_orders(a: Events, b: Events) -> List[Text] {
+    var out = b.order
+    for uid in a.order { if not b.events.has(uid) { out.push(uid) } }
+    return out
+}
+// One event with its changed days and the zones that it names, as a file.
+fn alone(zones: List[ical.Component], events: List[ical.Component]) -> Text! {
+    var out = (try ical.parse(HEAD + FOOT))[0]
+    for z in zones {
+        let id = value_of(z, "TZID")
+        if events.any(fn(e) = e.properties.any(fn(p) = p.param("TZID").otherwise("") == id)) { out.components.push(z) }
+    }
+    for e in events { out.components.push(e) }
+    return try out.text()
+}
+// A name for the file on the server. A UID can hold anything, so an odd one is rewritten.
+fn Sync.free_place(s: Sync, uid: Text) -> Text {
+    let base = plain_name(uid)
+    var href = "{base}.ics"
+    var n = 2
+    while s.places.has(href) {
+        href = "{base}-{n}.ics"
+        n += 1
+    }
+    return href
+}
+// Letters and digits stay, and everything else becomes its number. A very long one is cut and gets a checksum. Two that end up
+// with the same name are kept apart by what is in the file, so nothing depends on the checksum being strong.
+fn plain_name(uid: Text) -> Text {
+    let digits = "0123456789abcdef"
+    var out: List[Text] = []
+    var sum = 7
+    for i in 0..uid.len {
+        let b = uid.byte(i)
+        sum = (sum * 257 + b) % 1000000000039
+        let plain = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95 or (b == 46 and i > 0)
+        if i < 60 or uid.len <= 120 { out.push(if plain { uid.slice(i, i + 1) } else { "_" + digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1) }) }
+    }
+    return out.join("") + (if uid.len > 120 { "-{sum}" } else { "" })
+}
+
+// What to ask the server next, or nothing. `ask` is `get`, `put` or `delete`. A `put` with an empty `etag` may only make a
+// new file (If-None-Match: *). Everything else may only happen to the version with that `etag` (If-Match).
+export fn Sync.next(s: Sync) -> Text {
+    for i in s.items {
+        if i.check { return asking(i, "get", "") }
+        if not i.clash.is_some() and i.refused == "" and not alike(i.known, i.mine) {
+            match i.mine {
+                Some(text) => return asking(i, "put", text),
+                None => return asking(i, "delete", "")
+            }
+        }
+    }
+    return ""
+}
+fn asking(i: Item, ask: Text, body: Text) -> Text = json.write(json.Json.Object([json.field("ask", json.Json.Text(ask)), json.field("href", json.Json.Text(i.href)), json.field("etag", json.Json.Text(i.etag)), json.field("body", json.Json.Text(body))]), 0)
+
+// Says that a change is about to be sent. Save after this, and only then send it.
+export fn Sync.going(var s: Sync, href: Text) -> ! {
+    let at = try s.place(href)
+    s.items[at].sent = s.items[at].mine
+    s.items[at].deleting = not s.items[at].mine.is_some()
+    // Until an answer comes, nobody knows what the server has.
+    s.items[at].check = true
+    s.touch(href)
+}
+// What the server answered to a `put` or a `delete`. `said` is one of these:
+//   `done`     it has the change. `etag` is the new one, or empty if the server does not tell.
+//   `changed`  it has another version by now, so nothing was changed (412, or 404 for a file that should be there).
+//   `refused`  it will never take this (such as 403 or 413). `why` is shown to the person, and the change waits.
+//   `unsure`   no answer, or a fault of the server. What it has is asked before anything else.
+export fn Sync.answered(var s: Sync, href: Text, said: Text, etag: Text, why: Text) -> ! {
+    let at = try s.place(href)
+    if not s.items[at].check { fail "nothing was sent for {href}" }
+    match said {
+        "done" => {
+            let sent = s.items[at].sent
+            s.items[at].known = sent
+            s.items[at].etag = if sent.is_some() { etag } else { "" }
+            s.items[at].check = sent.is_some() and etag == ""
+            s.items[at].sent = Option.None
+        },
+        "changed" => { s.items[at].sent = Option.None },
+        "refused" => {
+            s.items[at].refused = if why == "" { "the server does not take this" } else { why }
+            s.items[at].check = false
+            s.items[at].sent = Option.None
+        },
+        "unsure" => {},
+        _ => fail "an answer is `done`, `changed`, `refused` or `unsure`"
+    }
+    if said != "unsure" { s.items[at].deleting = false }
+    s.touch(href)
+    s.tidy()
+}
+// What the server answered to a `get`: the file with its `etag`.
+export fn Sync.found(var s: Sync, href: Text, etag: Text, text: Text) -> ! {
+    if etag == "" { fail "a file needs an etag" }
+    let at = try s.place(href)
+    let i = s.items[at]
+    s.items[at].check = false
+    s.items[at].sent = Option.None
+    s.items[at].deleting = false
+    s.items[at].refused = ""
+    s.touch(href)
+    let uid = uid_of(text) catch why {
+        // It must not stand in the way of all others. It is not overwritten either, because the old etag stays.
+        s.items[at].refused = "the file on the server can not be read: {why}"
+        return
+    }
+    s.items[at].uid = uid
+    let theirs = Option.Some(text)
+    if i.uid != "" and i.uid != uid and i.mine.is_some() and not i.known.is_some() {
+        // Only the name of the file was the same. So the new event from here needs another one.
+        s.items[at].known = theirs
+        s.items[at].mine = theirs
+        s.items[at].etag = etag
+        s.items[at].clash = Option.None
+        s.fresh(i.uid, i.mine)
+        return
+    }
+    // The change got through, and only the answer was lost. So that is the version that both sides come from.
+    let base = if i.sent.is_some() and alike(i.sent, theirs) { i.sent } else { i.known }
+    if alike(i.mine, theirs) or alike(i.mine, base) {
+        s.items[at].known = theirs
+        // What the server has is kept word by word.
+        s.items[at].mine = theirs
+        s.items[at].etag = etag
+        s.items[at].clash = Option.None
+        return
+    }
+    if alike(base, theirs) {
+        s.items[at].known = theirs
+        s.items[at].etag = etag
+        s.items[at].clash = Option.None
+        return
+    }
+    match i.mine {
+        Some(mine) => {
+            let m = merge.merge(match base { Some(b) => Option.Some(try read(b)), None => Option.None }, try read(mine), try read(text))
+            if m.clashes.len == 0 {
+                s.items[at].mine = Option.Some(try m.file.text())
+                s.items[at].known = theirs
+                s.items[at].etag = etag
+                s.items[at].clash = Option.None
+            } else { s.items[at].clash = Option.Some(Clash { theirs: theirs, etag: etag, about: m.clashes }) }
+        },
+        // It was deleted here and changed there.
+        None => { s.items[at].clash = Option.Some(Clash { theirs: theirs, etag: etag, about: ["deleted here"] }) }
+    }
+}
+fn uid_of(text: Text) -> Text! {
+    var uid = ""
+    for c in (try read(text)).components {
+        if c.name != "VTIMEZONE" {
+            let here = value_of(c, "UID")
+            if here == "" { fail "an event has no UID" }
+            if uid != "" and uid != here { fail "there is more than one event in it" }
+            uid = here
+        }
+    }
+    if uid == "" { fail "there is no event in it" }
+    return uid
+}
+// What the server answered to a `get`: there is no such file.
+export fn Sync.missing(var s: Sync, href: Text) -> ! {
+    s.gone(try s.place(href))
+    s.tidy()
+}
+fn Sync.gone(var s: Sync, at: Int) {
+    let i = s.items[at]
+    s.items[at].check = false
+    s.items[at].sent = Option.None
+    s.items[at].etag = ""
+    s.touch(i.href)
+    s.items[at].deleting = false
+    s.items[at].refused = ""
+    // It was deleted from here, and then somebody wanted it back. So it is new.
+    let back = i.deleting and i.mine.is_some()
+    if not i.known.is_some() or back or not i.mine.is_some() or alike(i.mine, i.known) {
+        // A new event that did not arrive is sent again. Everything else is gone here too.
+        if i.known.is_some() and not back { s.items[at].mine = Option.None }
+        s.items[at].known = Option.None
+        s.items[at].clash = Option.None
+    } else { s.items[at].clash = Option.Some(Clash { theirs: Option.None, etag: "", about: ["deleted there"] }) }
+}
+
+// The list of files that the server has, as JSON: `{"seen": [{"href": "a.ics", "etag": "1"}], "gone": ["b.ics"], "whole":
+// true}`. With `whole`, `seen` is everything, so what is not in it is gone. Gives how many files have to be asked for.
+// If nearly everything seems to be gone, nothing happens, unless `sure` says that a person has confirmed it.
+export fn Sync.heard(var s: Sync, list: Text, sure: Bool) -> Int! {
+    let j = try json.parse(list)
+    var seen: Map[Text, Text] = Map.new()
+    var order: List[Text] = []
+    match j.get("seen") {
+        Some(l) => match l {
+            List(all) => for x in all {
+                let href = try text_in(x, "href")
+                if not is_place(href) { fail "the server sent a name that is not one: {json.quoted(href)}" }
+                let etag = try text_in(x, "etag")
+                if etag == "" { fail "{href} has no etag" }
+                if not seen.has(href) { order.push(href) }
+                seen.set(href, etag)
+            },
+            _ => fail "`seen` is a list"
+        },
+        None => fail "`seen` is missing"
+    }
+    if order.len > MOST_ITEMS { fail "there are too many events" }
+    var lost: List[Int] = []
+    let whole = match j.get("whole") { Some(w) => match w { Bool(b) => b, _ => false }, None => false }
+    if whole { for i in 0..s.items.len { if is_there(s.items[i]) and not seen.has(s.items[i].href) { lost.push(i) } } } else {
+        match j.get("gone") {
+            Some(l) => match l {
+                List(all) => for x in all {
+                    match x {
+                        Text(href) => { if s.places.has(href) and not seen.has(href) { lost.push(s.places.get(href).otherwise(0)) } },
+                        _ => fail "`gone` is a list of names"
+                    }
+                },
+                _ => fail "`gone` is a list of names"
+            },
+            None => {}
+        }
+    }
+    let there = s.items.filter(fn(i) = is_there(i)).len
+    if not sure and lost.len > MANY and lost.len * 2 > there { fail "{lost.len} of {there} events seem to be deleted on the server" }
+    for href in order {
+        let at = s.places.get(href).otherwise(-1)
+        let etag = seen.get(href).otherwise("")
+        if at < 0 {
+            s.places.set(href, s.items.len)
+            s.items.push(Item { href: href, uid: "", etag: "", known: Option.None, mine: Option.None, sent: Option.None, deleting: false, check: true, refused: "", clash: Option.None })
+            s.touch(href)
+        } else {
+            let now = match s.items[at].clash { Some(c) => c.etag, None => s.items[at].etag }
+            if now != etag and not s.items[at].check {
+                s.items[at].check = true
+                s.touch(href)
+            }
+        }
+    }
+    // The list can be older than the last change, so each one is asked for before it is believed.
+    for at in lost {
+        if not s.items[at].check {
+            s.items[at].check = true
+            s.touch(s.items[at].href)
+        }
+    }
+    return s.items.filter(fn(i) = i.check).len
+}
+fn text_in(j: json.Json, name: Text) -> Text! {
+    match j.get(name) {
+        Some(v) => match v { Text(t) => return t, _ => fail "`{name}` is a text" },
+        None => fail "`{name}` is missing"
+    }
+}
+// A name of a file, and never a way to another place.
+fn is_place(t: Text) -> Bool {
+    if t.len == 0 or t.len > 500 or t == "." or t == ".." { return false }
+    for i in 0..t.len { if t.byte(i) < 33 or t.byte(i) == 47 or t.byte(i) == 92 or t.byte(i) == 63 or t.byte(i) == 35 or t.byte(i) == 127 { return false } }
+    return true
+}
+
+// The events about which a person has to decide, as JSON.
+export fn Sync.clashes(s: Sync) -> Text {
+    var out: List[json.Json] = []
+    for i in s.items {
+        match i.clash {
+            Some(c) => out.push(json.Json.Object([json.field("href", json.Json.Text(i.href)), json.field("uid", json.Json.Text(i.uid)), json.field("mine", maybe(i.mine)), json.field("theirs", maybe(c.theirs)), json.field("about", json.texts(c.about))])),
+            None => {}
+        }
+    }
+    return json.write(json.Json.List(out), 0)
+}
+// Decides. `way` is `mine`, `theirs`, or `both`: then the version of this device becomes an event of its own, with `fresh` as
+// its UID.
+export fn Sync.settle(var s: Sync, href: Text, way: Text, fresh: Text) -> ! {
+    let at = try s.place(href)
+    let i = s.items[at]
+    let c = try i.clash.or_fail("there is nothing to decide about {href}")
+    if way == "both" {
+        let mine = try i.mine.or_fail("it was deleted here, so there are not two versions")
+        if not c.theirs.is_some() { fail "it was deleted there, so there are not two versions" }
+        if fresh == "" or s.items.any(fn(x) = x.uid == fresh) { fail "an event needs a UID of its own" }
+        var file = (try ical.parse(mine))[0]
+        for n in 0..file.components.len {
+            for p in 0..file.components[n].properties.len { if file.components[n].properties[p].name == "UID" { file.components[n].properties[p].value = fresh } }
+        }
+        let text = try file.text()
+        s.fresh(fresh, Option.Some(text))
+    }
+    if way != "mine" and way != "theirs" and way != "both" { fail "decide for `mine`, `theirs` or `both`" }
+    s.items[at].known = c.theirs
+    s.items[at].etag = c.etag
+    s.items[at].clash = Option.None
+    s.items[at].refused = ""
+    if way != "mine" { s.items[at].mine = c.theirs }
+    s.touch(href)
+    s.tidy()
+}
+// How things stand, as JSON: how many changes wait to be sent, how many files are to be asked for, and what was refused.
+export fn Sync.state(s: Sync) -> Text {
+    var waiting = 0
+    var asking = 0
+    var refused: List[json.Json] = []
+    for i in s.items {
+        if i.check { asking += 1 }
+        if not i.clash.is_some() and i.refused == "" and not alike(i.known, i.mine) { waiting += 1 }
+        if i.refused != "" { refused.push(json.Json.Object([json.field("href", json.Json.Text(i.href)), json.field("uid", json.Json.Text(i.uid)), json.field("why", json.Json.Text(i.refused))])) }
+    }
+    return json.write(json.Json.Object([json.field("waiting", json.Json.Number(waiting)), json.field("asking", json.Json.Number(asking)), json.field("clashes", json.Json.Number(s.items.filter(fn(i) = i.clash.is_some()).len)), json.field("refused", json.Json.List(refused))]), 0)
+}
+
+// Keeping it. Each event is a row of its own, so that a small change is a small one in the storage too.
+
+// The names of the rows that have changed since the last time, as JSON. A row that `row` does not know is deleted.
+export fn Sync.touched(var s: Sync) -> Text {
+    let out = json.write(json.texts(s.touched), 0)
+    s.touched = []
+    s.marked = Set.new()
+    return out
+}
+export fn Sync.row(s: Sync, href: Text) -> Text {
+    let at = s.places.get(href).otherwise(-1)
+    if at < 0 { return "" }
+    let i = s.items[at]
+    let clash = match i.clash {
+        Some(c) => json.Json.Object([json.field("theirs", maybe(c.theirs)), json.field("etag", json.Json.Text(c.etag)), json.field("about", json.texts(c.about))]),
+        None => json.Json.Null
+    }
+    return json.write(json.Json.Object([json.field("version", json.Json.Number(1)), json.field("href", json.Json.Text(i.href)), json.field("uid", json.Json.Text(i.uid)), json.field("etag", json.Json.Text(i.etag)), json.field("known", maybe(i.known)), json.field("mine", maybe(i.mine)), json.field("sent", maybe(i.sent)), json.field("deleting", json.Json.Bool(i.deleting)), json.field("check", json.Json.Bool(i.check)), json.field("refused", json.Json.Text(i.refused)), json.field("clash", clash)]), 0)
+}
+// Takes a row back out of the storage.
+export fn Sync.load(var s: Sync, row: Text) -> ! {
+    let j = try json.parse(row)
+    match j.get("version") {
+        Some(v) => { if v != json.Json.Number(1) { fail "this row was written by a newer version" } },
+        None => fail "this is not a row"
+    }
+    let href = try text_in(j, "href")
+    if s.places.has(href) { fail "{href} is there already" }
+    if s.items.len >= MOST_ITEMS * 2 { fail "there are too many events" }
+    let clash: Clash? = match j.get("clash").otherwise(json.Json.Null) {
+        Null => Option.None,
+        Object(_) => {
+            let c = j.get("clash").otherwise(json.Json.Null)
+            var about: List[Text] = []
+            match c.get("about").otherwise(json.Json.Null) {
+                List(l) => for x in l { match x { Text(t) => about.push(t), _ => fail "`about` is a list of texts" } },
+                _ => fail "`about` is a list of texts"
+            }
+            Option.Some(Clash { theirs: try maybe_in(c, "theirs"), etag: try text_in(c, "etag"), about: about })
+        },
+        _ => fail "`clash` can not be read"
+    }
+    s.places.set(href, s.items.len)
+    s.items.push(Item { href: href, uid: try text_in(j, "uid"), etag: try text_in(j, "etag"), known: try maybe_in(j, "known"), mine: try maybe_in(j, "mine"), sent: try maybe_in(j, "sent"), deleting: try yes_in(j, "deleting"), check: try yes_in(j, "check"), refused: try text_in(j, "refused"), clash: clash })
+}
+fn yes_in(j: json.Json, name: Text) -> Bool! {
+    match j.get(name) {
+        Some(v) => match v { Bool(b) => return b, _ => fail "`{name}` is true or false" },
+        None => fail "`{name}` is missing"
+    }
+}
+fn maybe(t: Text?) -> json.Json = match t { Some(x) => json.Json.Text(x), None => json.Json.Null }
+fn maybe_in(j: json.Json, name: Text) -> Text?! {
+    match j.get(name) {
+        Some(v) => match v { Text(t) => return Option.Some(t), Null => return Option.None, _ => fail "`{name}` is a text or null" },
+        None => fail "`{name}` is missing"
+    }
+}
+
+fn Sync.place(s: Sync, href: Text) -> Int! {
+    let at = s.places.get(href).otherwise(-1)
+    if at < 0 { fail "there is no {href}" }
+    return at
+}
+fn Sync.touch(var s: Sync, href: Text) {
+    if s.marked.has(href) { return }
+    s.marked.add(href)
+    s.touched.push(href)
+}
+// Forgets events that are neither here nor on the server.
+fn Sync.tidy(var s: Sync) {
+    if not s.items.any(fn(i) = is_over(i)) { return }
+    for href in s.items.filter(fn(i) = is_over(i)).map(fn(i) = i.href) { s.touch(href) }
+    s.items = s.items.filter(fn(i) = not is_over(i))
+    s.places = Map.new()
+    for n in 0..s.items.len { s.places.set(s.items[n].href, n) }
+}
+// As far as this device knows, the server has it.
+fn is_there(i: Item) -> Bool = i.known.is_some() or (match i.clash { Some(c) => c.theirs.is_some(), None => false })
+fn is_over(i: Item) -> Bool = not i.known.is_some() and not i.mine.is_some() and not i.check and i.refused == "" and not i.clash.is_some()
+fn value_of(c: ical.Component, name: Text) -> Text {
+    let found = c.all(name)
+    return if found.len > 0 { found[0].value } else { "" }
+}
+// The same event, also when another program has written it in another order.
+fn alike(a: Text?, b: Text?) -> Bool {
+    if a == b { return true }
+    match a {
+        Some(x) => match b {
+            Some(y) => {
+                let p = ical.parse(x) catch _ { [] }
+                let q = ical.parse(y) catch _ { [] }
+                return p.len == 1 and q.len == 1 and merge.same(p[0], q[0])
+            },
+            None => return false
+        },
+        None => return false
+    }
+}
+
+const SWIM = "BEGIN:VEVENT\r\nUID:swim\r\nSUMMARY:Swim\r\nDTSTART:20270114T160000Z\r\nEND:VEVENT\r\n"
+const YOGA = "BEGIN:VEVENT\r\nUID:yoga\r\nSUMMARY:Yoga\r\nDTSTART:20270115T160000Z\r\nEND:VEVENT\r\n"
+fn cal(events: Text) -> Text = HEAD + events + FOOT
+fn asked(s: Sync) -> Text {
+    let j = json.parse(s.next()) catch _ { return "nothing" }
+    let ask = text_in(j, "ask") catch _ { "" }
+    let href = text_in(j, "href") catch _ { "" }
+    let etag = text_in(j, "etag") catch _ { "" }
+    return "{ask} {href} {etag}".trim()
+}
+fn failing(var s: Sync, before: Text, after: Text) -> Text {
+    s.take(before, after) catch why { return why }
+    return ""
+}
+// A device that has the event `swim` with the etag 1, as the server has it.
+fn device() -> Sync! {
+    var s = Sync.new()
+    try s.heard("\{\"seen\": [\{\"href\": \"swim.ics\", \"etag\": \"1\"}], \"whole\": true}", false)
+    try s.found("swim.ics", "1", cal(SWIM))
+    return s
+}
+
+test "a new event is sent once, and only as a new one" {
+    var s = Sync.new()
+    expect asked(s) == "nothing" and (try s.take("", cal(SWIM))) == 1
+    expect asked(s) == "put swim.ics" and s.next().contains("\"etag\": \"\"") and s.next().contains("SUMMARY:Swim")
+    try s.going("swim.ics")
+    // Between sending and the answer, only the server knows.
+    expect asked(s) == "get swim.ics"
+    try s.answered("swim.ics", "done", "1", "")
+    expect asked(s) == "nothing" and (try s.take(cal(SWIM), cal(SWIM))) == 0
+}
+test "after a lost answer, the server is asked first" {
+    for arrived in [true, false] {
+        var s = Sync.new()
+        try s.take("", cal(SWIM))
+        try s.going("swim.ics")
+        // The program stops here and starts again with what was saved.
+        var again = Sync.new()
+        try again.load(s.row("swim.ics"))
+        expect asked(again) == "get swim.ics"
+        if arrived { try again.found("swim.ics", "1", cal(SWIM)) } else { try again.missing("swim.ics") }
+        expect asked(again) == (if arrived { "nothing" } else { "put swim.ics" })
+    }
+}
+test "a change is sent for the version that it was made from" {
+    var s = try device()
+    try s.take(try s.file(), cal(SWIM.split("Swim").join("Dive")))
+    expect asked(s) == "put swim.ics 1"
+    try s.going("swim.ics")
+    try s.answered("swim.ics", "changed", "", "")
+    expect asked(s) == "get swim.ics 1"
+    try s.found("swim.ics", "2", cal(SWIM.split("DTSTART").join("LOCATION:Pool\r\nDTSTART")))
+    // Both changes are there now, and it is sent for the new version.
+    expect asked(s) == "put swim.ics 2" and s.next().contains("Dive") and s.next().contains("Pool")
+    try s.going("swim.ics")
+    try s.answered("swim.ics", "done", "", "")
+    // The server did not say the new etag, so it is asked.
+    expect asked(s) == "get swim.ics"
+}
+test "a change that comes while another one is on its way is not lost" {
+    var s = try device()
+    let first = cal(SWIM.split("Swim").join("Dive"))
+    try s.take(try s.file(), first)
+    try s.going("swim.ics")
+    try s.take(first, cal(SWIM.split("Swim").join("Row")))
+    try s.answered("swim.ics", "done", "2", "")
+    expect asked(s) == "put swim.ics 2" and s.next().contains("Row")
+}
+test "two different changes are for a person to decide" {
+    for way in ["mine", "theirs", "both"] {
+        var s = try device()
+        try s.take(try s.file(), cal(SWIM.split("Swim").join("Dive")))
+        try s.heard("\{\"seen\": [\{\"href\": \"swim.ics\", \"etag\": \"2\"}]}", false)
+        expect asked(s) == "get swim.ics 1"
+        try s.found("swim.ics", "2", cal(SWIM.split("Swim").join("Row")))
+        // Nothing is sent until then, and it is still so after a new start.
+        var again = Sync.new()
+        try again.load(s.row("swim.ics"))
+        expect asked(again) == "nothing" and again.clashes().contains("\"about\": [\"the title\"]") and again.row("swim.ics") == s.row("swim.ics")
+        try again.settle("swim.ics", way, "fresh")
+        expect asked(again) == (if way == "mine" { "put swim.ics 2" } else { if way == "both" { "put fresh.ics" } else { "nothing" } })
+        let file = try again.file()
+        expect file.contains("Dive") == (way != "theirs") and file.contains("Row") == (way != "mine")
+    }
+}
+test "deleting" {
+    var s = try device()
+    try s.take(try s.file(), cal(""))
+    expect asked(s) == "delete swim.ics 1"
+    try s.going("swim.ics")
+    // Somebody wants it back before the answer comes.
+    try s.take(cal(""), cal(SWIM))
+    try s.missing("swim.ics")
+    expect asked(s) == "put swim.ics" and s.next().contains("\"etag\": \"\"")
+    s = try device()
+    try s.take(try s.file(), cal(""))
+    try s.going("swim.ics")
+    try s.answered("swim.ics", "done", "", "")
+    expect asked(s) == "nothing" and s.row("swim.ics") == "" and s.touched().contains("swim.ics")
+    // Gone there and unchanged here: it is gone. Changed here: somebody decides.
+    s = try device()
+    expect (try s.heard("\{\"seen\": [], \"whole\": true}", false)) == 1 and asked(s) == "get swim.ics 1"
+    try s.missing("swim.ics")
+    expect (try s.file()) == cal("")
+    s = try device()
+    try s.take(try s.file(), cal(SWIM.split("Swim").join("Dive")))
+    try s.heard("\{\"seen\": [], \"gone\": [\"swim.ics\"]}", false)
+    try s.missing("swim.ics")
+    expect s.clashes().contains("deleted there") and asked(s) == "nothing"
+    try s.settle("swim.ics", "mine", "")
+    expect asked(s) == "put swim.ics"
+}
+test "the page looked at an older calendar" {
+    var s = try device()
+    let seen = try s.file()
+    try s.heard("\{\"seen\": [\{\"href\": \"swim.ics\", \"etag\": \"2\"}]}", false)
+    try s.found("swim.ics", "2", cal(SWIM.split("Swim").join("Row")))
+    expect failing(var s, seen, cal(SWIM.split("Swim").join("Dive"))) == "this event was changed in between: swim"
+    expect failing(var s, seen, cal(SWIM.split("DTSTART").join("LOCATION:Pool\r\nDTSTART") + YOGA)) == ""
+    let file = try s.file()
+    expect file.contains("Row") and file.contains("Pool") and file.contains("Yoga")
+}
+test "a server that seems to be empty deletes nothing" {
+    var s = Sync.new()
+    var all = ""
+    var seen: List[Text] = []
+    for n in 0..20 {
+        all = all + SWIM.split("swim").join("e{n}")
+        seen.push("\{\"href\": \"e{n}.ics\", \"etag\": \"1\"}")
+    }
+    try s.heard("\{\"seen\": [{seen.join(",")}], \"whole\": true}", false)
+    for n in 0..20 { try s.found("e{n}.ics", "1", cal(SWIM.split("swim").join("e{n}"))) }
+    let empty = "\{\"seen\": [], \"whole\": true}"
+    let why = hearing(var s, empty, false)
+    expect why == "20 of 20 events seem to be deleted on the server" and asked(s) == "nothing"
+    expect (try s.heard(empty, true)) == 20
+}
+fn hearing(var s: Sync, list: Text, sure: Bool) -> Text {
+    s.heard(list, sure) catch why { return why }
+    return ""
+}
+test "what the server refuses, and what can not be read, does not stop the rest" {
+    var s = try device()
+    try s.take(try s.file(), cal(SWIM.split("Swim").join("Dive") + YOGA))
+    try s.going("swim.ics")
+    try s.answered("swim.ics", "refused", "", "too large")
+    expect asked(s) == "put yoga.ics" and s.state().contains("\"waiting\": 1") and s.state().contains("too large")
+    // A new change of it is tried again.
+    try s.take(try s.file(), cal(SWIM.split("Swim").join("Dive in") + YOGA))
+    expect asked(s) == "put swim.ics 1"
+    s = try device()
+    try s.heard("\{\"seen\": [\{\"href\": \"swim.ics\", \"etag\": \"2\"}, \{\"href\": \"odd.ics\", \"etag\": \"1\"}]}", false)
+    try s.found("swim.ics", "2", "broken")
+    try s.found("odd.ics", "1", cal(SWIM + YOGA))
+    expect asked(s) == "nothing" and (try s.file()).contains("Swim") and s.state().contains("there is more than one event in it")
+    // It is not overwritten: the change is for the version before.
+    try s.take(try s.file(), cal(SWIM.split("Swim").join("Dive")))
+    expect asked(s) == "put swim.ics 1"
+}
+test "names on the server are never a way to another place" {
+    var s = Sync.new()
+    for bad in ["", ".", "..", "a/b.ics", "a\\\\b", "a b.ics", "a?b", "a#b"] {
+        let why = hearing(var s, "\{\"seen\": [\{\"href\": \"{bad}\", \"etag\": \"1\"}]}", false)
+        expect why.starts_with("the server sent a name that is not one")
+    }
+    for bad in ["", "[]", "\{}", "\{\"seen\": 1}", "\{\"seen\": [1]}", "\{\"seen\": [\{\"href\": \"a\"}]}", "\{\"seen\": [\{\"href\": \"a\", \"etag\": \"\"}]}", "\{\"seen\": [], \"gone\": [1]}"] { expect hearing(var s, bad, false) != "" }
+    try s.take("", cal(SWIM.split("swim").join("../a b") + YOGA.split("yoga").join(".hidden") + SWIM.split("swim").join("me@home ä")))
+    expect s.items.map(fn(i) = i.href) == ["_2e._2fa_20b.ics", "_2ehidden.ics", "me_40home_20_c3_a4.ics"]
+    var long = "x"
+    for _ in 0..8 { long = long + long }
+    expect plain_name(long).len < 80 and plain_name(long) != plain_name(long + "y") and plain_name(long + "y") != plain_name(long + "z")
+}
+
+test "an event that somebody else deleted in the meantime is asked for, also after a decision" {
+    // The server took a change and did not tell the new etag. Before that is asked, somebody else changes the event too.
+    var s = try device()
+    try s.take(try s.file(), cal(SWIM.split("Swim").join("Dive")))
+    try s.going("swim.ics")
+    try s.answered("swim.ics", "done", "", "")
+    try s.take(try s.file(), cal(SWIM.split("Swim").join("Row")))
+    try s.found("swim.ics", "3", cal(SWIM.split("Swim").join("Run")))
+    expect s.clashes().contains("the title") and (try s.heard("\{\"seen\": [], \"whole\": true}", false)) == 1
+    try s.missing("swim.ics")
+    expect s.clashes().contains("deleted there")
+}
+test "a new event meets a file that nobody has looked into yet" {
+    for other in [false, true] {
+        var s = Sync.new()
+        try s.heard("\{\"seen\": [\{\"href\": \"swim.ics\", \"etag\": \"1\"}]}", false)
+        expect (try s.take("", cal(SWIM))) == 1 and asked(s) == "get swim.ics"
+        // Mostly it is the same event. If only the name of the file is the same, both events stay.
+        try s.found("swim.ics", "1", cal(if other { YOGA } else { SWIM }))
+        expect asked(s) == (if other { "put swim-2.ics" } else { "nothing" })
+        expect (try s.file()).contains("Yoga") == other and (try s.file()).contains("Swim")
+    }
+}

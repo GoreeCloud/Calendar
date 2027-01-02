@@ -1,6 +1,6 @@
 # Core foundation
 
-Internal document revision: rev.7. External version: 0.1.0. Last edited: 2027-01-02T12:52:03+00:00.
+Internal document revision: rev.8. External version: 0.1.0. Last edited: 2027-01-02T13:41:15+00:00.
 
 What the Calendar core does today, how it behaves and what it leaves to others. Everything here is original Codi code. No third-party source is imported.
 
@@ -76,6 +76,18 @@ The engine reads the value of an RRULE and lists the starts of an event in a win
 - **What is refused:** moving a whole series when its rule can't say the new days, such as “the first Monday” to a Tuesday, or when it repeats every hour or faster. One occurrence can still be moved. Each change gives a new calendar and keeps the old one, so it can be undone. An event that could not be saved and read back the same is refused.
 - **Bounded:** 50,000 events in a file, 10,000 occurrences of one event and 100,000 of all in one question. Each event has a limit on work, and all share one too. An event that is too much, such as one that repeats every second, is named, and the others are shown.
 
+### Changes that wait to be sent
+
+`engine/sync.codi` keeps a calendar on a device and knows what the server still has to hear. It opens no connection and no file. The program around it asks the server, and keeps one row for each event in its own storage.
+
+- **A change is sent for the version that it was made from** (If-Match), and a new event only as a new one (If-None-Match). So nobody's change is overwritten.
+- **Before something is sent, that is saved.** If the program stops or the answer is lost, the server is asked first what it has. So nothing is sent twice.
+- **Both changed the same event:** `engine/merge.codi` joins them when they changed different things. A new title and a new place are both kept. Start, end and repeating belong together.
+- **Both changed the same thing differently,** or one deleted what the other changed: nothing is decided. The person chooses mine, theirs or both.
+- **A server that suddenly seems nearly empty** deletes nothing here until a person confirms it.
+- **What can't be read or is refused** is named, doesn't stop the rest, and is not overwritten.
+- **One case where too much is better than too little:** if a device never hears that its new event arrived, and somebody else deletes the event in the meantime, the device sends it again.
+
 ### Free time of one calendar
 
 `Book.free_times` gives only the gaps, in UTC and without titles. Cancelled events, events that are marked as free, and events without a length keep nobody busy. If anything in the calendar can't be read, or the answer would be incomplete, it fails and says nothing else. The caller has to check who may ask.
@@ -93,7 +105,7 @@ The engine reads the value of an RRULE and lists the starts of an event in a win
 
 ## Not built
 
-Guests, RDATE with a period, storage, DAV and reservations. A zone that is known only by its name can't be used yet: Codi has no time zone database ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)). A local time is never quietly treated as UTC.
+Guests, RDATE with a period, a database, the connection to DAV, and reservations. A zone that is known only by its name can't be used yet: Codi has no time zone database ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)). A local time is never quietly treated as UTC.
 
 [Testing](TESTING.md) says how all of this is checked.
 

@@ -1,15 +1,17 @@
 # Testing and release requirements
 
-Internal document revision: rev.8. External version: 0.1.0. Last edited: 2027-01-02T12:52:03+00:00.
+Internal document revision: rev.9. External version: 0.1.0. Last edited: 2027-01-02T13:41:15+00:00.
 
 ## What is tested today
 
-- **71 test groups** in the six modules of `engine/`. They also check that all memory is released.
+- **90 test groups** in the six modules of `engine/`. They also check that all memory is released.
 - **1,000 random rules** compared with a reference in Python. `tests/recurrence_compare.py` makes the rules, and `tests/recurrence_answers.txt` holds the answers, so CI needs no extra package.
 - **2,419 questions about time zones** compared with Python's zoneinfo, which reads the IANA database. `tests/zones_compare.py` makes them for 18 places, 7 of them also written as rules and asked about until 2100. `tests/zones_answers.txt` holds the answers. On December 27, 2026, all 597 zones of the database (version 2026f) were compared, and 15,814 of 15,814 answers agreed. One of them is Cuba, whose yearly rule pauses: it keeps its summer clock from March 2026 to November 2027.
 - **400 random calendars** compared with recurring-ical-events 3.10.3, another program for calendar files. `tests/events_compare.py` makes them, and `tests/events_answers.txt` holds the answers. The other program finds the starts and matches changed occurrences. The ends are worked out by the script from the standard.
 - **300 random calendars with reminders** compared with answers that Python works out. `tests/reminders_compare.py` makes them, and `tests/reminders_answers.txt` holds the answers. On January 2, 2027, 10,000 more were compared once, and all agreed.
 - **10,000 random changes of repeating events** compared with recurring-ical-events 3.10.3. `tests/edits_compare.py` lets the engine change or remove one, this and later, or all, and the other program reads the file before and after. All agreed on January 2, 2027. It needs a Python package, so it is run by hand and not by CI.
+- **Several devices at once:** `tests/sync_sim.mjs` lets two or three devices change one calendar, with connections that break and programs that stop at any moment, and then checks that everybody has the same and that no change was lost. CI runs 6,000 rounds, 3,000 of them new each time. 18,000 more were run on January 2, 2027.
+- **A real CalDAV server:** `tests/sync_dav.mjs` lets three devices share a calendar over Radicale 3.9.4, the engine of GoreeCloud DAV, and throws away every third answer. Radicale runs on the same computer, with invented events. It is not GoreeCloud DAV itself.
 - **The engine in a page** compared with the same engine as a program. `tests/desk_web.mjs` makes calendars for up to four people, 240 rounds in each run, and works out the free times a second time in JavaScript, except around days when the clocks change.
 - **A real browser:** `tests/desk_page.mjs` loads the engine in Chrome, on a page that may load nothing from elsewhere.
 - **The web app:** its types, its rules for days, and 19 tests on a phone and on a computer in Chrome, Firefox and WebKit. They look at every view, save, find, change, delete and bring back an event, change one day or several of a series, go to other months, and check that nothing is wider than the screen, that texts have enough contrast in light and dark, that nothing is loaded from elsewhere, and that the page works without a connection. The last one is not run in WebKit. The device of the tests is in another time zone than the calendar on purpose.
@@ -37,6 +39,11 @@ codi build engine/desk.codi --library --target web -o web
 codi build engine/desks.codi -o desks
 node tests/desk_web.mjs web ./desks
 node tests/desk_page.mjs web
+codi test engine/merge.codi --check-memory
+codi test engine/sync.codi --check-memory
+codi build engine/sync.codi --library --target web -o sync
+node tests/sync_sim.mjs sync
+node tests/sync_dav.mjs sync python3
 cd apps/web && npm ci && CODI=<path to codi> npm run engine && npm run check && npm run build && npm test
 python3 tests/check_docs.py
 ```
