@@ -1,8 +1,8 @@
 # Roadmap
 
-Internal document revision: rev.8. External version: 0.1.0. Last edited: 2027-01-02T12:52:03+00:00.
+Internal document revision: rev.9. External version: 0.1.0. Last edited: 2027-01-02T13:41:15+00:00.
 
-**Now:** phase 1. Dates, free time, repeating events, time zones, iCalendar files and their events are in the core, and the calendars of several people together, also for web pages. A first web app shows them with an invented household. The engine also finds reminders. Next is storage on the device, and then the server.
+**Now:** phase 1. Dates, free time, repeating events, time zones, iCalendar files and their events are in the core, and the calendars of several people together, also for web pages. A first web app shows them with an invented household. The engine also finds reminders. A store of changes keeps devices in step. Next are the connection to GoreeCloud DAV, and then Calendar's server.
 
 **Phase 0 is not closed:** the review of outside projects and their rights, and the contracts with DAV, are still open.
 

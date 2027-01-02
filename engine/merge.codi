@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Two people changed the same event, each without the other. This joins both changes, or says that only a person can.
+//
+// Both versions are compared with the one they come from. What only one of them changed is taken. What both changed in the
+// same way is taken once. What both changed differently is a clash, and then nothing is decided here.
+use ical
+
+pub struct Merged { pub file: ical.Component, pub clashes: List[Text] }
+
+// What belongs together: a new start with the old end would be an event that nobody wanted.
+fn group_of(name: Text) -> Text = match name {
+    "DTSTART" => "the time",
+    "DTEND" => "the time",
+    "DURATION" => "the time",
+    "RRULE" => "the time",
+    "RDATE" => "the time",
+    "SUMMARY" => "the title",
+    "LOCATION" => "the place",
+    "GEO" => "the place",
+    "DESCRIPTION" => "the notes",
+    "TRANSP" => "whether it takes time",
+    "STATUS" => "the status",
+    _ => name
+}
+// These say when and by which program something was written. Nobody means anything by them.
+fn is_technical(name: Text) -> Bool = ["DTSTAMP", "LAST-MODIFIED", "SEQUENCE", "CREATED", "PRODID", "VERSION", "CALSCALE", "METHOD"].contains(name)
+// Here each line stands for itself, so both may add and take away some.
+fn is_list(name: Text) -> Bool = ["EXDATE", "ATTENDEE", "CATEGORIES", "COMMENT", "ATTACH", "CONTACT", "RELATED-TO", "RESOURCES", "REQUEST-STATUS"].contains(name)
+
+// The name of a part inside of a calendar: a zone, an event, or one changed occurrence of it.
+fn key(c: ical.Component) -> Text {
+    let uid = value_of(c, "UID")
+    let id = value_of(c, "TZID")
+    let day = value_of(c, "RECURRENCE-ID")
+    return "{c.name} {c.name.len} {uid.len} {uid} {id} {day}"
+}
+fn value_of(c: ical.Component, name: Text) -> Text {
+    let found = c.all(name)
+    return if found.len > 0 { found[0].value } else { "" }
+}
+fn line(p: ical.Property) -> Text {
+    return p.text() catch _ { "{p.name}:{p.value}" }
+}
+fn body(c: ical.Component) -> Text {
+    return c.text() catch _ { "" }
+}
+// Two versions that mean the same. Programs put lines in another order, and write their own name and time into a file.
+pub fn same(a: ical.Component, b: ical.Component) -> Bool = a == b or settled(a) == settled(b)
+fn settled(c: ical.Component) -> Text {
+    let lines = c.properties.filter(fn(p) = not is_technical(p.name)).map(fn(p) = line(p)).sorted()
+    let parts = c.components.map(fn(x) = settled(x)).sorted()
+    return "{c.name}\n{lines.join("")}({parts.join(",")})"
+}
+
+// `base` is the version that both come from, if there is one. All three are whole calendars with one event in them.
+pub fn merge(base: ical.Component?, mine: ical.Component, theirs: ical.Component) -> Merged {
+    if same(mine, theirs) { return Merged { file: theirs, clashes: [] } }
+    var clashes: List[Text] = []
+    match base {
+        Some(b) => {
+            if same(b, mine) { return Merged { file: theirs, clashes: [] } }
+            if same(b, theirs) { return Merged { file: mine, clashes: [] } }
+            let file = joined(b, mine, theirs, var clashes)
+            check_series(b, mine, theirs, var clashes)
+            return Merged { file: file, clashes: unique(clashes) }
+        },
+        // The same event was made twice. Which lines are missing on one side can not be told from a change.
+        None => return Merged { file: theirs, clashes: ["the whole event"] }
+    }
+}
+fn unique(l: List[Text]) -> List[Text] {
+    var out: List[Text] = []
+    for t in l { if not out.contains(t) { out.push(t) } }
+    return out
+}
+fn joined(base: ical.Component, mine: ical.Component, theirs: ical.Component, var clashes: List[Text]) -> ical.Component {
+    var out = ical.Component { name: theirs.name, properties: [], components: [] }
+    // Lines, one group after the other, in the order in which they are first seen.
+    var groups: List[Text] = []
+    for c in [theirs, mine, base] { for p in c.properties { if not groups.contains(group_of(p.name)) { groups.push(group_of(p.name)) } } }
+    for g in groups {
+        let b = base.properties.filter(fn(p) = group_of(p.name) == g)
+        let m = mine.properties.filter(fn(p) = group_of(p.name) == g)
+        let t = theirs.properties.filter(fn(p) = group_of(p.name) == g)
+        let bl = b.map(fn(p) = line(p)).sorted()
+        let ml = m.map(fn(p) = line(p)).sorted()
+        let tl = t.map(fn(p) = line(p)).sorted()
+        if ml == tl or ml == bl { for p in t { out.properties.push(p) } } else {
+            if tl == bl { for p in m { out.properties.push(p) } } else {
+                if is_technical(g) { for p in (if later(m, t) { m } else { t }) { out.properties.push(p) } } else {
+                    if is_list(g) {
+                        for p in t { if ml.contains(line(p)) or not bl.contains(line(p)) { out.properties.push(p) } }
+                        for p in m { if not tl.contains(line(p)) and not bl.contains(line(p)) { out.properties.push(p) } }
+                    } else {
+                        clashes.push(g)
+                        for p in t { out.properties.push(p) }
+                    }
+                }
+            }
+        }
+    }
+    // Parts. Reminders have no name, so each is known by all that it says.
+    var keys: List[Text] = []
+    for c in [theirs, mine] { for x in c.components { if not keys.contains(name_of(x)) { keys.push(name_of(x)) } } }
+    for k in keys {
+        let b = base.components.find(fn(x) = name_of(x) == k)
+        let m = mine.components.find(fn(x) = name_of(x) == k)
+        let t = theirs.components.find(fn(x) = name_of(x) == k)
+        match m {
+            Some(mc) => match t {
+                Some(tc) => match b {
+                    Some(bc) => out.components.push(joined(bc, mc, tc, var clashes)),
+                    None => {
+                        if not same(mc, tc) { clashes.push(part_name(tc)) }
+                        out.components.push(tc)
+                    }
+                },
+                None => match b {
+                    // It is gone on their side. That counts, unless it was changed here.
+                    Some(bc) => { if not same(bc, mc) { clashes.push(part_name(mc)) } },
+                    None => out.components.push(mc)
+                }
+            },
+            None => match t {
+                Some(tc) => match b {
+                    Some(bc) => {
+                        if not same(bc, tc) {
+                            clashes.push(part_name(tc))
+                            out.components.push(tc)
+                        }
+                    },
+                    None => out.components.push(tc)
+                },
+                None => {}
+            }
+        }
+    }
+    return out
+}
+fn name_of(c: ical.Component) -> Text = if c.name == "VALARM" or value_of(c, "UID") == "" and c.name != "VTIMEZONE" { settled(c) } else { key(c) }
+fn part_name(c: ical.Component) -> Text = match c.name { "VALARM" => "a reminder", "VEVENT" => if value_of(c, "RECURRENCE-ID") == "" { "the event" } else { "one day of the series" }, _ => c.name }
+fn later(a: List[ical.Property], b: List[ical.Property]) -> Bool {
+    if a.len == 0 { return false }
+    if b.len == 0 { return true }
+    // A number grows in length first, and all times are written in the same length.
+    return a[0].value.len > b[0].value.len or (a[0].value.len == b[0].value.len and a[0].value > b[0].value)
+}
+
+// One side moved a whole series, and the other one changed or left out a single day of it. Each alone is clear, and together
+// the single day belongs to a series that is not there any more.
+fn check_series(base: ical.Component, mine: ical.Component, theirs: ical.Component, var clashes: List[Text]) {
+    if (moved(base, mine) and days(base) != days(theirs)) or (moved(base, theirs) and days(base) != days(mine)) { clashes.push("the time") }
+}
+fn main_of(c: ical.Component) -> ical.Component? = c.components.find(fn(x) = x.name == "VEVENT" and value_of(x, "RECURRENCE-ID") == "")
+fn time_lines(c: ical.Component?) -> List[Text] = match c { Some(x) => x.properties.filter(fn(p) = group_of(p.name) == "the time").map(fn(p) = line(p)).sorted(), None => [] }
+fn moved(a: ical.Component, b: ical.Component) -> Bool = time_lines(main_of(a)) != time_lines(main_of(b))
+fn days(c: ical.Component) -> List[Text] {
+    var out: List[Text] = []
+    for x in c.components {
+        if x.name == "VEVENT" {
+            if value_of(x, "RECURRENCE-ID") == "" { for p in x.all("EXDATE") { out.push(line(p)) } } else { out.push(settled(x)) }
+        }
+    }
+    return out.sorted()
+}
+
+fn event(lines: Text) -> ical.Component! = (try ical.parse("BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:x\nBEGIN:VEVENT\nUID:1\n{lines}\nEND:VEVENT\nEND:VCALENDAR\n"))[0]
+fn both(base: Text, mine: Text, theirs: Text) -> Text! {
+    let m = merge(Option.Some(try event(base)), try event(mine), try event(theirs))
+    if m.clashes.len > 0 { return "clash: " + m.clashes.join(", ") }
+    return m.file.components[0].properties.filter(fn(p) = p.name != "UID").map(fn(p) = "{p.name}={p.value}").sorted().join(" ") + (if m.file.components[0].components.len > 0 { " +{m.file.components[0].components.len}" } else { "" })
+}
+const A = "SUMMARY:Swim\nDTSTART:20270114T160000Z\nDTEND:20270114T170000Z"
+
+test "changes of different things are joined" {
+    expect (try both(A, A.split("Swim").join("Dive"), "{A}\nLOCATION:Pool")) == "DTEND=20270114T170000Z DTSTART=20270114T160000Z LOCATION=Pool SUMMARY=Dive"
+    expect (try both("{A}\nLOCATION:Pool", A, "{A}\nLOCATION:Pool\nDESCRIPTION:Towel")) == "DESCRIPTION=Towel DTEND=20270114T170000Z DTSTART=20270114T160000Z SUMMARY=Swim"
+    expect (try both(A, A, A.split("Swim").join("Dive"))).contains("Dive") and (try both(A, A.split("Swim").join("Dive"), A)).contains("Dive")
+}
+test "the same change on both sides is one change" {
+    expect (try both(A, A.split("Swim").join("Dive"), A.split("Swim").join("Dive"))).contains("SUMMARY=Dive")
+    // Another program puts the lines in another order and writes when it did that.
+    expect same(try event("{A}\nDTSTAMP:20270101T000000Z"), try event("DTSTAMP:20270102T000000Z\nDTEND:20270114T170000Z\nDTSTART:20270114T160000Z\nSUMMARY:Swim\nSEQUENCE:4"))
+    expect not same(try event(A), try event("{A}\nLOCATION:Pool"))
+}
+test "a time is changed as a whole" {
+    let longer = A.split("170000Z").join("180000Z")
+    expect (try both(A, longer, A.split("160000Z").join("150000Z"))) == "clash: the time"
+    expect (try both(A, longer, A.split("Swim").join("Dive"))).contains("DTEND=20270114T180000Z DTSTART=20270114T160000Z SUMMARY=Dive")
+}
+test "what both changed differently is a clash" {
+    expect (try both(A, A.split("Swim").join("Dive"), A.split("Swim").join("Row"))) == "clash: the title"
+    expect (try both("{A}\nX-COLOR:1", "{A}\nX-COLOR:2", "{A}\nX-COLOR:3\nLOCATION:Pool")) == "clash: X-COLOR"
+    let twice = merge(Option.None, try event(A), try event("{A}\nLOCATION:Pool"))
+    expect twice.clashes == ["the whole event"]
+    expect merge(Option.None, try event(A), try event(A)).clashes.len == 0
+}
+test "lists and the technical lines are joined" {
+    let base = "{A}\nRRULE:FREQ=DAILY\nEXDATE:20270116T160000Z\nSEQUENCE:9\nDTSTAMP:20270101T000000Z"
+    let mine = "{A}\nRRULE:FREQ=DAILY\nEXDATE:20270116T160000Z\nEXDATE:20270117T160000Z\nSEQUENCE:10\nDTSTAMP:20270103T000000Z"
+    let theirs = "{A}\nRRULE:FREQ=DAILY\nEXDATE:20270118T160000Z\nSEQUENCE:11\nDTSTAMP:20270102T000000Z"
+    expect (try both(base, mine, theirs)) == "DTEND=20270114T170000Z DTSTAMP=20270103T000000Z DTSTART=20270114T160000Z EXDATE=20270117T160000Z EXDATE=20270118T160000Z RRULE=FREQ=DAILY SEQUENCE=11 SUMMARY=Swim"
+}
+test "a day of a series that was moved as a whole is a clash" {
+    let base = "{A}\nRRULE:FREQ=DAILY"
+    expect (try both(base, base.split("T160000Z").join("T150000Z"), "{base}\nEXDATE:20270116T160000Z")) == "clash: the time"
+    let one = "\nEND:VEVENT\nBEGIN:VEVENT\nUID:1\nRECURRENCE-ID:20270116T160000Z\nSUMMARY:Own\nDTSTART:20270116T180000Z"
+    expect (try both(base, base.split("T160000Z").join("T150000Z"), base + one)) == "clash: the time"
+    let both_kept = merge(Option.Some(try event(base)), try event(base.split("Swim").join("Dive")), try event(base + one))
+    expect both_kept.clashes.len == 0 and both_kept.file.components.len == 2 and value_of(both_kept.file.components[0], "SUMMARY") == "Dive"
+    // One day was changed here and taken away there.
+    expect merge(Option.Some(try event(base + one)), try event((base + one).split("Own").join("Mine")), try event(base)).clashes == ["one day of the series"]
+    expect merge(Option.Some(try event(base + one)), try event((base + one).split("Swim").join("Dive")), try event(base)).file.components.len == 1
+}
+test "reminders are joined" {
+    let ten = "\nBEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT10M\nEND:VALARM"
+    let hour = "\nBEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT1H\nEND:VALARM"
+    expect (try both(A + ten, A, A + ten + hour)).contains(" +1") and (try both(A, A + ten, A + hour)).contains(" +2")
+    expect (try both(A + ten, A + ten + hour, A + ten + hour)).contains(" +2")
+}

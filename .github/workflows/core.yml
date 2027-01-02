@@ -25,7 +25,7 @@ jobs:
       - name: Test calendar foundation
         run: |
           C="$RUNNER_TEMP/codi/target/release/codi"
-          for f in calendar recurrence ical zone event desk expand zones events edits desks; do
+          for f in calendar recurrence ical zone event desk merge sync expand zones events edits desks; do
             "$C" format --check "engine/$f.codi"
             "$C" check "engine/$f.codi"
           done
@@ -35,6 +35,8 @@ jobs:
           "$C" test engine/zone.codi --check-memory
           "$C" test engine/event.codi --check-memory
           "$C" test engine/desk.codi --check-memory
+          "$C" test engine/merge.codi --check-memory
+          "$C" test engine/sync.codi --check-memory
       - name: Compare recurrence with the answers of python-dateutil
         run: |
           "$RUNNER_TEMP/codi/target/release/codi" build engine/expand.codi -o "$RUNNER_TEMP/expand"
@@ -54,10 +56,18 @@ jobs:
           C="$RUNNER_TEMP/codi/target/release/codi"
           "$C" build engine/desk.codi --library --target web -o "$RUNNER_TEMP/web"
           "$C" build engine/desks.codi -o "$RUNNER_TEMP/desks"
+          "$C" build engine/sync.codi --library --target web -o "$RUNNER_TEMP/sync"
       - name: Compare the page with the program
         run: |
           node tests/desk_web.mjs "$RUNNER_TEMP/web" "$RUNNER_TEMP/desks"
           node tests/desk_web.mjs "$RUNNER_TEMP/web" "$RUNNER_TEMP/desks" "$GITHUB_RUN_ID" 200
+      - name: Change one calendar on several devices at once
+        run: |
+          node tests/sync_sim.mjs "$RUNNER_TEMP/sync" 2 3000
+          node tests/sync_sim.mjs "$RUNNER_TEMP/sync" "$GITHUB_RUN_ID" 3000
+          python3 -m venv "$RUNNER_TEMP/radicale"
+          "$RUNNER_TEMP/radicale/bin/pip" install --quiet radicale==3.9.4
+          node tests/sync_dav.mjs "$RUNNER_TEMP/sync" "$RUNNER_TEMP/radicale/bin/python"
       - name: Run the engine in a real browser
         run: node tests/desk_page.mjs "$RUNNER_TEMP/web"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0

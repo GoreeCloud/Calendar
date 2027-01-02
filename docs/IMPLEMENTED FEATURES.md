@@ -1,6 +1,6 @@
 # Implemented features
 
-Internal document revision: rev.8. External version: 0.1.0. Last edited: 2027-01-02T12:52:03+00:00.
+Internal document revision: rev.9. External version: 0.1.0. Last edited: 2027-01-02T13:41:15+00:00.
 
 Only what is built, merged and tested. There is a core, and a web app that shows it with invented data. There is no server, storage, release or published site yet.
 
@@ -14,6 +14,7 @@ Only what is built, merged and tested. There is a core, and a web app that shows
 | Several people together | What happens for everybody in a stretch of time, and when nobody has plans. An event can be added, changed, removed, or given to another person. Built for web pages too | 14 test groups. The page, the program and a second calculation agree for random calendars, and it runs in Chrome under a strict content security policy |
 | Web app, with invented data | Month, week, day with people side by side, list, search, one event, and a form for a new or an old one that warns about clashes. A change or a deletion is for one day, for this and all later ones, or for all, and can be undone. Notes, whole days, events that repeat, and a light and a dark look. It fits phones and computers, works without a connection after the first visit, and says so when a calendar can’t be read | 19 tests on a phone and on a computer, in Chrome, Firefox and WebKit |
 | Reminders | When somebody is to be reminded, for every kind of trigger in RFC 5545. Nothing reminds anybody yet | 6 test groups, and 300 random calendars compared with answers from Python |
+| Changes that wait to be sent | Keeps a calendar on a device in step with a server, without losing or doubling a change. Joins changes of two people, or asks. The program around it has to make the connection, and no app does yet | 19 test groups, a real CalDAV server, and thousands of rounds with several devices, broken connections and sudden stops |
 | Free time of one calendar | Only the gaps, without titles. It fails when a calendar is incomplete | 1 test group |
 | Events | Read them from a file, find what happens in a stretch of time, and add, change or remove an event, one occurrence, this and all later ones, or a whole series | 19 test groups. 400 random calendars and 10,000 random changes compared with another program |
 
