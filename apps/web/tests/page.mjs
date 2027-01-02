@@ -63,10 +63,34 @@ for (const engine of engines) {
       await page.getByRole('textbox', { name: 'Name' }).fill('Pizza, a movie; and “more”'); await page.getByPlaceholder('Add a place').fill('At home'); await shot(page, 'new');
       await page.getByRole('button', { name: 'Save' }).click(); await gone(page);
       const row = agenda(page).getByText('Pizza, a movie; and “more”'); await row.waitFor(); assert.equal(await agenda(page).getByText('5 PM to 6:30 PM').count(), 1);
-      await add(page); await page.locator('dialog .field-row').first().click(); await page.getByLabel('Start').fill('16:30'); await page.getByText('You all have Pizza').waitFor();
-      await page.getByLabel('Start').fill('20:00'); await page.getByLabel('End', { exact: true }).fill('19:00'); await page.getByText('The end has to be after the start.').waitFor(); await page.keyboard.press('Escape'); await gone(page);
+      await add(page); await page.locator('dialog .field-row').first().click(); await page.getByLabel('Start', { exact: true }).fill('16:30'); await page.getByText('You all have Pizza').waitFor();
+      await page.getByLabel('Start', { exact: true }).fill('20:00'); await page.getByLabel('End', { exact: true }).fill('19:00'); await page.getByText('The end has to be after the start.').waitFor(); await page.keyboard.press('Escape'); await gone(page);
       await row.click(); await page.getByText('At home').waitFor(); await shot(page, 'event'); await page.getByRole('button', { name: 'Delete event' }).click(); await gone(page); assert.equal(await row.count(), 0);
       await page.getByRole('button', { name: 'Undo' }).click(); await row.waitFor(); assert.deepEqual(bad, []); await context.close();
+    });
+    await test('an event is changed, goes to another person and lasts for days', async () => {
+      const { page, context, bad } = await open(); const list = agenda(page), change = () => page.getByRole('button', { name: 'Change', exact: true }).click(), save = async () => { await page.getByRole('button', { name: 'Save' }).click(); await gone(page); };
+      await list.getByText('Art show').click(); await change(); await page.getByText('Mia is free then').waitFor(); await page.getByRole('textbox', { name: 'Name' }).fill('Art and music'); await page.getByPlaceholder('Add a note').fill('Bring the blue painting.\nAnd a frame.');
+      await page.locator('dialog').getByText('Sam', { exact: true }).click(); await page.locator('dialog .field-row').first().click(); await page.getByLabel('Start', { exact: true }).fill('17:00'); assert.equal(await page.getByLabel('End', { exact: true }).inputValue(), '19:00'); await page.getByText('You all have Taco night then').waitFor();
+      await page.getByLabel('End', { exact: true }).fill('18:00'); await page.getByText('Sam is free then').waitFor(); await shot(page, 'change'); await save();
+      assert.match((await list.locator('.row', { hasText: 'Art and music' }).innerText()).replace(/\s+/g, ' '), /5 PM 6 PM Art and music Sam/); await list.getByText('Art and music').click(); await page.getByText('And a frame.').waitFor(); await page.getByText('Maple Street School, main hall').waitFor();
+      await change(); await page.locator('dialog .field-row').first().click(); await page.getByText('All day', { exact: true }).click(); await page.getByLabel('Last day').fill('2027-01-16'); await save(); await list.getByText('3 days').first().waitFor();
+      await page.getByRole('button', { name: 'Undo' }).click(); await list.locator('.row', { hasText: /5 PM\s*6 PM\s*Art and music/ }).waitFor(); assert.match(await page.locator('h1').innerText(), /January/); assert.deepEqual(bad, []); await context.close();
+    });
+    await test('one, this and later, or all of a series', async () => {
+      const { page, context, bad } = await open(); const change = () => page.getByRole('button', { name: 'Change', exact: true }).click(), names = () => page.evaluate(() => [...document.querySelectorAll('.ribbon')].map((r) => r.getAttribute('aria-label')).filter((l) => /Swim|Dive/.test(l)).map((l) => l.replace(/, Mia, \w+, /, ' ')));
+      const start = await names(), day = async (n) => page.locator('.cell:not(.out)', { hasText: new RegExp(`^(Jan )?${n}(\\+\\d)?$`) }).click({ position: { x: 8, y: 8 } });
+      const turn = async (way) => { await day(25); await agenda(page).getByText(/Swim|Dive/).first().click(); await change(); await page.getByRole('textbox', { name: 'Name' }).fill('Dive'); await page.getByRole('button', { name: 'Save' }).click(); await page.getByText('Change which ones?').waitFor(); assert.deepEqual(await page.evaluate(contrast), []); await shot(page, 'which'); await page.getByText(way).click(); await gone(page); };
+      const dives = start.filter((n) => /Swim January 25|Swim January 29|Swim January 30|Swim February/.test(n)).length; assert.ok(dives >= 2);
+      await turn('Only this one'); assert.equal((await names()).filter((n) => n.startsWith('Dive')).length, 1); assert.ok((await names()).includes('Dive January 25')); await page.getByRole('button', { name: 'Undo' }).click(); assert.deepEqual(await names(), start);
+      await turn('This and all later ones'); assert.equal((await names()).filter((n) => n.startsWith('Dive')).length, dives); await page.getByRole('button', { name: 'Undo' }).click(); assert.deepEqual(await names(), start);
+      await turn('All of them'); assert.ok((await names()).filter((n) => n.startsWith('Dive')).length > dives); assert.equal((await names()).filter((n) => n.startsWith('Swim')).length, 1); await page.getByRole('button', { name: 'Undo' }).click();
+      await day(25); await agenda(page).getByText('Swim').first().click(); await page.getByRole('button', { name: 'Delete event' }).click(); await page.getByText('Delete which ones?').waitFor(); assert.ok((await page.locator('.ask').boundingBox()).height < 420); await page.keyboard.press('Escape'); await page.getByText('Delete which ones?').waitFor({ state: 'detached' }); assert.equal(await page.locator('dialog').count(), 1);
+      await page.getByRole('button', { name: 'Delete event' }).click(); await page.getByText('This and all later ones').click(); await gone(page); assert.equal((await names()).length, start.length - dives); assert.deepEqual(bad, []); await context.close();
+    });
+    await test('a new event that repeats', async () => {
+      const { page, context } = await open(); await add(page); await page.getByRole('textbox', { name: 'Name' }).fill('Walk'); await page.getByRole('combobox', { name: 'Repeats' }).selectOption('Every 2 weeks'); await page.getByRole('button', { name: 'Save' }).click(); await gone(page);
+      const walks = await page.locator('.ribbon[aria-label^="Walk"]').evaluateAll((all) => all.map((e) => e.getAttribute('aria-label'))); assert.ok(walks.includes('Walk, Everyone, Thursday, January 28') && !walks.some((w) => w.includes('January 21')), walks.join()); await agenda(page).getByText('Walk').click(); await page.getByText('Every 2 weeks').waitFor(); await context.close();
     });
     await test('text with markup stays text', async () => {
       const { page, context, bad } = await open(); const text = '<img src=x onerror=alert(1)>';
@@ -81,7 +105,7 @@ for (const engine of engines) {
       const { page, context } = await open(); await page.getByRole('button', { name: 'Search', exact: true }).click(); const box = page.getByRole('searchbox'); assert.ok(await box.evaluate((e) => e === document.activeElement));
       await box.fill('MAPLE art'); await page.getByText('1 found').waitFor(); await box.fill('swim'); await page.getByText('found', { exact: false }).first().waitFor(); const many = Number.parseInt(await page.locator('.found-list .heading b').innerText()); assert.ok(many > 8);
       await page.getByRole('button', { name: 'This month' }).click(); assert.equal(Number.parseInt(await page.locator('.found-list .heading b').innerText()), 3); await shot(page, 'search');
-      await page.locator('.found-list .row').nth(1).click(); await page.getByText('Delete all of them').waitFor(); await page.goBack(); await page.getByText('3 found').waitFor(); await context.close();
+      await page.locator('.found-list .row').nth(1).click(); await page.getByText('Every week', { exact: true }).waitFor(); await page.goBack(); await page.getByText('3 found').waitFor(); await context.close();
     });
     await test('the back button closes what is open, and the focus comes back', async () => {
       const { page, context } = await open(); const button = page.getByRole('button', { name: 'Search', exact: true }); await button.focus(); await page.keyboard.press('Enter'); await page.locator('dialog').waitFor(); await page.goBack(); await gone(page);
@@ -145,7 +169,7 @@ console.log(`${passed} passed, ${failed.length} failed`); if (failed.length || !
 function contrast() {
   const canvas = document.createElement('canvas').getContext('2d', { willReadFrequently: true }), read = (c) => { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = c; canvas.fillRect(0, 0, 1, 1); const d = canvas.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2], d[3] / 255]; };
   const light = (c) => { const [r, g, b] = c.slice(0, 3).map((v) => ((v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
-  const out = [], root = document.querySelector('dialog') ?? document.body, walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const out = [], root = [...document.querySelectorAll('dialog')].at(-1) ?? document.body, walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let n; (n = walk.nextNode());) {
     const e = n.parentElement, style = getComputedStyle(e); if (!n.textContent.trim() || !e.checkVisibility({ visibilityProperty: true, opacityProperty: true }) || !Number.parseFloat(style.fontSize) || e.closest('.hide, .out, .jump, :disabled, .avatar') || e.closest('.steps')?.clientWidth === 1) continue;
     if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TITLE'].includes(e.tagName)) continue;

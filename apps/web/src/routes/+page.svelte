@@ -15,7 +15,7 @@
   import Search from '#lib/Search.svelte';
   import { Calendar, empty, tone, type Draft, type View } from '#lib/calendar.svelte.ts';
   import { DAYS, dateInput, dayName, monthName, otherMonth, parts, readDate, weekOf, weeksOf } from '#lib/dates.ts';
-  import type { Gap, Hit } from '#lib/events.ts';
+  import { lastDay, type Gap, type Hit } from '#lib/events.ts';
   import { ME, people } from '#lib/household.ts';
 
   const calendar = new Calendar(), views: [View, string][] = [['month', 'Month'], ['week', 'Week'], ['day', 'Day'], ['list', 'List']];
@@ -25,15 +25,18 @@
   const show = (name: string) => pushState('', { sheet: name });
   // One step back and no more, also when a browser asks twice: the next step would leave the page.
   let closing = false;
-  const close = () => { if (!closing && sheet) { closing = true; history.back(); } };
+  const close = (steps = 1) => { if (!closing && sheet) { closing = true; history.go(-steps); } };
   $effect(() => { void sheet; closing = false; });
   const open = (h: Hit) => { hit = h; show('event'); };
-  const plan = (g: Gap) => create({ owner: 'Everyone', title: '', place: '', day: g.start.day, from: Math.ceil(g.start.minute / 15) * 15, to: Math.min(Math.ceil(g.start.minute / 15) * 15 + 90, g.end.minute) });
-  function create(d?: Draft) {
+  const blank = (day: number, from: number, to: number): Draft => ({ owner: 'Everyone', title: '', place: '', notes: '', whole: false, start: { day, minute: from }, end: { day: day + Math.floor(to / 1440), minute: to % 1440 }, rule: '' });
+  const plan = (g: Gap) => { const from = Math.ceil(g.start.minute / 15) * 15; draft = blank(g.start.day, from, Math.min(from + 90, g.end.minute)); show('new'); };
+  function create() {
     // It starts where everyone is free, and otherwise at the next whole hour.
     const free = calendar.free(calendar.day)?.start.minute, next = calendar.day === calendar.now.day ? Math.min(Math.ceil((calendar.now.minute + 1) / 60) * 60, 22 * 60) : 10 * 60;
-    const from = free === undefined ? next : Math.ceil(free / 15) * 15;
-    draft = d ?? { owner: 'Everyone', title: '', place: '', day: calendar.day, from, to: from + 60 }; show('new');
+    const from = free === undefined ? next : Math.ceil(free / 15) * 15; draft = blank(calendar.day, from, from + 60); show('new');
+  }
+  function change(h: Hit) {
+    draft = { owner: h.owner, title: h.title, place: h.place, notes: h.notes, whole: h.wholeDay, start: h.wholeDay ? { day: h.start.day, minute: 9 * 60 } : h.start, end: h.wholeDay ? { day: lastDay(h), minute: 10 * 60 } : h.end, rule: h.rule, was: h }; show('change');
   }
 
   onMount(() => {
@@ -107,6 +110,6 @@
     {#if calendar.ready && calendar.view === 'month'}<section class="side" aria-label="The chosen day"><Agenda {calendar} day={calendar.day} {open} {plan} /><hr /><Agenda {calendar} day={calendar.day + 1} {open} {plan} /></section>{/if}
     <div class="dock"><nav aria-label="Views">{@render choices()}</nav><button class="add" aria-label="New event" disabled={!calendar.ready} onclick={() => create()}><Icon name="plus" size={26} /></button></div>
   </div>
-  {#if sheet === 'about'}<About {calendar} {close} />{:else if sheet === 'search'}<Search {calendar} {close} {open} />{:else if sheet === 'event' && hit}{#key hit.key}<Details {calendar} {hit} {close} {plan} />{/key}{:else if sheet === 'new' && draft}<NewEvent {calendar} start={draft} {close} />{/if}
+  {#if sheet === 'about'}<About {calendar} {close} />{:else if sheet === 'search'}<Search {calendar} {close} {open} />{:else if sheet === 'event' && hit}{#key hit.key}<Details {calendar} {hit} {close} {plan} change={() => change(hit!)} />{/key}{:else if (sheet === 'new' || sheet === 'change') && draft}<NewEvent {calendar} start={draft} {close} done={() => close(sheet === 'change' ? 2 : 1)} />{/if}
   {#if calendar.undo}<div class="undo" role="status"><span>{calendar.undo.text}</span><button onclick={() => calendar.undo?.back()}>Undo</button></div>{/if}
 {/if}
