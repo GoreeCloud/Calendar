@@ -80,7 +80,7 @@ for (const engine of engines) {
     await test('one, this and later, or all of a series', async () => {
       const { page, context, bad } = await open(); const change = () => page.getByRole('button', { name: 'Change', exact: true }).click(), names = () => page.evaluate(() => [...document.querySelectorAll('.ribbon')].map((r) => r.getAttribute('aria-label')).filter((l) => /Swim|Dive/.test(l)).map((l) => l.replace(/, Mia, \w+, /, ' ')));
       const start = await names(), day = async (n) => page.locator('.cell:not(.out)', { hasText: new RegExp(`^(Jan )?${n}(\\+\\d)?$`) }).click({ position: { x: 8, y: 8 } });
-      const turn = async (way) => { await day(25); await agenda(page).getByText(/Swim|Dive/).first().click(); await change(); await page.getByRole('textbox', { name: 'Name' }).fill('Dive'); await page.getByRole('button', { name: 'Save' }).click(); await page.getByText('Change which ones?').waitFor(); await shot(page, 'which'); await page.getByText(way).click(); await gone(page); };
+      const turn = async (way) => { await day(25); await agenda(page).getByText(/Swim|Dive/).first().click(); await change(); await page.getByRole('textbox', { name: 'Name' }).fill('Dive'); await page.getByRole('button', { name: 'Save' }).click(); await page.getByText('Change which ones?').waitFor(); assert.deepEqual(await page.evaluate(contrast), []); await shot(page, 'which'); await page.getByText(way).click(); await gone(page); };
       const dives = start.filter((n) => /Swim January 25|Swim January 29|Swim January 30|Swim February/.test(n)).length; assert.ok(dives >= 2);
       await turn('Only this one'); assert.equal((await names()).filter((n) => n.startsWith('Dive')).length, 1); assert.ok((await names()).includes('Dive January 25')); await page.getByRole('button', { name: 'Undo' }).click(); assert.deepEqual(await names(), start);
       await turn('This and all later ones'); assert.equal((await names()).filter((n) => n.startsWith('Dive')).length, dives); await page.getByRole('button', { name: 'Undo' }).click(); assert.deepEqual(await names(), start);
@@ -169,7 +169,7 @@ console.log(`${passed} passed, ${failed.length} failed`); if (failed.length || !
 function contrast() {
   const canvas = document.createElement('canvas').getContext('2d', { willReadFrequently: true }), read = (c) => { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = c; canvas.fillRect(0, 0, 1, 1); const d = canvas.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2], d[3] / 255]; };
   const light = (c) => { const [r, g, b] = c.slice(0, 3).map((v) => ((v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
-  const out = [], root = document.querySelector('dialog') ?? document.body, walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const out = [], root = [...document.querySelectorAll('dialog')].at(-1) ?? document.body, walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let n; (n = walk.nextNode());) {
     const e = n.parentElement, style = getComputedStyle(e); if (!n.textContent.trim() || !e.checkVisibility({ visibilityProperty: true, opacityProperty: true }) || !Number.parseFloat(style.fontSize) || e.closest('.hide, .out, .jump, :disabled, .avatar') || e.closest('.steps')?.clientWidth === 1) continue;
     if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TITLE'].includes(e.tagName)) continue;

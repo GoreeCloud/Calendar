@@ -1,6 +1,6 @@
 # Testing and release requirements
 
-Internal document revision: rev.6. External version: 0.1.0. Last edited: 2027-01-02T12:35:42+00:00.
+Internal document revision: rev.7. External version: 0.1.0. Last edited: 2027-01-02T12:47:36+00:00.
 
 ## What is tested today
 
@@ -11,7 +11,7 @@ Internal document revision: rev.6. External version: 0.1.0. Last edited: 2027-01
 - **10,000 random changes of repeating events** compared with recurring-ical-events 3.10.3. `tests/edits_compare.py` lets the engine change or remove one, this and later, or all, and the other program reads the file before and after. All agreed on January 2, 2027. It needs a Python package, so it is run by hand and not by CI.
 - **The engine in a page** compared with the same engine as a program. `tests/desk_web.mjs` makes calendars for up to four people, 240 rounds in each run, and works out the free times a second time in JavaScript, except around days when the clocks change.
 - **A real browser:** `tests/desk_page.mjs` loads the engine in Chrome, on a page that may load nothing from elsewhere.
-- **The web app:** its types, its rules for days, and 16 tests on a phone and on a computer in Chrome, Firefox and WebKit. They look at every view, save, find, delete and bring back an event, go to other months, and check that nothing is wider than the screen, that texts have enough contrast in light and dark, that nothing is loaded from elsewhere, and that the page works without a connection. The last one is not run in WebKit. The device of the tests is in another time zone than the calendar on purpose.
+- **The web app:** its types, its rules for days, and 19 tests on a phone and on a computer in Chrome, Firefox and WebKit. They look at every view, save, find, change, delete and bring back an event, change one day or several of a series, go to other months, and check that nothing is wider than the screen, that texts have enough contrast in light and dark, that nothing is loaded from elsewhere, and that the page works without a connection. The last one is not run in WebKit. The device of the tests is in another time zone than the calendar on purpose.
 - **The documents:** links work, and the six required files are there.
 
 The reference uses python-dateutil 2.8.2. Rules within a day are also worked out one step at a time by a second method, and both must agree. The top of the script explains where Calendar differs from dateutil on purpose, and two faults found in dateutil. For weeks that do not begin on Monday, only the project's own Python code checks the week number.
