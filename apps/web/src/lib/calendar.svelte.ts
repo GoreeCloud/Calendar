@@ -1,15 +1,22 @@
 import { load, type Desk } from './engine/desk.mjs';
 import engine from './engine/desk.wasm?url';
-import { parts, readWall, wallText, weekOf, weeksOf, type Day, type Wall } from './dates.ts';
+import { dayText, parts, readWall, wallText, weekOf, weeksOf, type Day, type Wall } from './dates.ts';
 import { length, lastDay, long, type Gap, type Hit } from './events.ts';
 import { household, people, zone } from './household.ts';
 
-type Told = { owner: string; uid: string; title: string; place: string; start: string; end: string; wholeDay: boolean; busy: boolean; repeats: boolean; occurrence: string; cancelled: boolean };
+type Told = { owner: string; uid: string; title: string; place: string; notes: string; start: string; end: string; wholeDay: boolean; busy: boolean; repeats: boolean; rule: string; occurrence: string; cancelled: boolean };
 export type Trouble = { owner: string; uid: string; why: string };
-export type Draft = { owner: string; title: string; place: string; day: Day; from: number; to: number };
+// What the form of an event holds. Of whole days, `end` is the last one. `was` is the event that is changed.
+export type Draft = { owner: string; title: string; place: string; notes: string; whole: boolean; start: Wall; end: Wall; rule: string; was?: Hit };
+// For which occurrences of a series a change is meant.
+export type Reach = 'one' | 'later' | 'all';
+export const moment = (w: Wall) => w.day * 1440 + w.minute;
 export type Find = { text: string; ahead: boolean; month: boolean; place: boolean; who: string; most: number };
 export const empty = (): Find => ({ text: '', ahead: true, month: false, place: false, who: '', most: 8 });
 export type View = 'month' | 'week' | 'day' | 'list';
+
+// This moment, as calendar files write it.
+const stamp = () => new Date().toISOString().replace(/[-:]|\.\d+/g, '');
 
 const WAKE = 8 * 60, SLEEP = 21 * 60, LEAST = 60;
 
@@ -37,7 +44,7 @@ export class Calendar {
   // The moment comes from the device, and what the clock on the wall shows then from the engine.
   tick() {
     if (!this.#desk) return;
-    const now = readWall(this.#desk.clock(new Date().toISOString().replace(/[-:]|\.\d+/g, '')));
+    const now = readWall(this.#desk.clock(stamp()));
     if (now.day !== this.now.day || now.minute !== this.now.minute) this.now = now;
   }
   #fill() { for (const [owner, file] of household(this.now.day)) this.#desk!.put(owner, file); this.#turn++; }
@@ -69,23 +76,26 @@ export class Calendar {
   #gaps(from: Wall, to: Wall, minutes: number): Gap[] | undefined {
     try { return (JSON.parse(this.#desk!.together(wallText(from), wallText(to), minutes)) as { start: string; end: string }[]).map((g) => ({ start: readWall(g.start), end: readWall(g.end) })); } catch { return; }
   }
-  // Who has plans at a time that somebody is choosing.
+  // Who has plans at a time that somebody is choosing. The event that is being changed is not in its own way.
   clash(d: Draft): Hit[] {
-    if (!this.#desk || d.to <= d.from) return [];
-    const start = { day: d.day, minute: d.from }, end = { day: d.day, minute: d.to }, at = (w: Wall) => w.day * 1440 + w.minute;
-    return this.all(d.day, d.day + 1).filter((h) => h.busy && at(h.start) < at(end) && at(start) < at(h.end) && (d.owner === 'Everyone' || h.owner === d.owner || h.owner === 'Everyone'));
+    if (!this.#desk || this.wrong(d)) return [];
+    const start = d.whole ? d.start.day * 1440 : moment(d.start), end = d.whole ? (d.end.day + 1) * 1440 : moment(d.end);
+    return this.all(d.start.day, d.end.day + 1).filter((h) => h.busy && !(d.was && h.owner === d.was.owner && h.uid === d.was.uid) && moment(h.start) < end && start < moment(h.end) && (d.owner === 'Everyone' || h.owner === d.owner || h.owner === 'Everyone'));
   }
+  wrong = (d: Draft) => (d.whole ? d.end.day < d.start.day : moment(d.end) <= moment(d.start));
 
-  #change(owner: string, said: string, what: (desk: Desk) => void) {
-    const desk = this.#desk!, before = desk.file(owner); what(desk); this.#turn++;
-    const undo = { text: said, back: () => { desk.put(owner, before); this.#turn++; if (this.undo === undo) this.undo = undefined; } };
+  // Does something to the calendars of these people, and can take it back.
+  #change(owners: string[], said: string, what: (desk: Desk) => void) {
+    const desk = this.#desk!, before = owners.map((o) => [o, desk.file(o)] as const); what(desk); this.#turn++;
+    const undo = { text: said, back: () => { for (const [o, file] of before) desk.put(o, file); this.#turn++; if (this.undo === undo) this.undo = undefined; } };
     this.undo = undo; setTimeout(() => { if (this.undo === undo) this.undo = undefined; }, 10_000);
   }
-  add(d: Draft) {
-    const now = new Date().toISOString().replace(/[-:]|\.\d+/g, '');
-    this.#change(d.owner, `Saved “${d.title.trim()}”`, (desk) => desk.add(d.owner, crypto.randomUUID(), d.title, d.place, '', wallText({ day: d.day, minute: d.from }), wallText({ day: d.day, minute: d.to }), '', now));
-    this.day = d.day;
+  save(d: Draft, reach: Reach = 'all') {
+    const now = stamp(), name = `“${d.title.trim()}”`, start = d.whole ? dayText(d.start.day) : wallText(d.start), end = d.whole ? dayText(d.end.day + 1) : wallText(d.end), was = d.was;
+    if (was) this.#change([...new Set([was.owner, d.owner])], `Changed ${name}`, (desk) => desk.change(was.owner, was.uid, was.occurrence, reach, crypto.randomUUID(), d.owner, d.title, d.place, d.notes, start, end, now));
+    else this.#change([d.owner], `Saved ${name}`, (desk) => desk.add(d.owner, crypto.randomUUID(), d.title, d.place, d.notes, start, end, d.rule, now));
+    this.day = d.start.day;
   }
-  remove(h: Hit) { this.#change(h.owner, `Deleted “${h.title}”`, (desk) => desk.remove(h.owner, h.uid, h.occurrence, 'all', new Date().toISOString().replace(/[-:]|\.\d+/g, ''))); }
+  remove(h: Hit, reach: Reach = 'all') { this.#change([h.owner], `Deleted “${h.title}”`, (desk) => desk.remove(h.owner, h.uid, h.occurrence, reach, stamp())); }
 }
 export const tone = (owner: string) => people.find((p) => p.id === owner)?.tone ?? 'gray';

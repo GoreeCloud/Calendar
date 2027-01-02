@@ -1,6 +1,6 @@
 import { clock, type Day, type Wall } from './dates.ts';
 
-export type Hit = { key: string; owner: string; uid: string; title: string; place: string; start: Wall; end: Wall; wholeDay: boolean; repeats: boolean; occurrence: string; cancelled: boolean; busy: boolean };
+export type Hit = { key: string; owner: string; uid: string; title: string; place: string; notes: string; start: Wall; end: Wall; wholeDay: boolean; repeats: boolean; rule: string; occurrence: string; cancelled: boolean; busy: boolean };
 export type Gap = { start: Wall; end: Wall };
 
 // The last day on which an event is still seen. One that ends at midnight does not reach into the next day.
@@ -11,6 +11,14 @@ export const length = (g: Gap) => (g.end.day - g.start.day) * 1440 + g.end.minut
 export function when(h: Hit) {
   if (!long(h)) return `${clock(h.start.minute)} to ${clock(h.end.minute)}`;
   const n = lastDay(h) - h.start.day + 1; return h.wholeDay ? (n === 1 ? 'All day' : `${n} days`) : `${n} days, from ${clock(h.start.minute)}`;
+}
+
+// How an event repeats, for the rules that can be said in a few words.
+export const REPEATS = [['', 'Does not repeat'], ['FREQ=DAILY', 'Every day'], ['FREQ=WEEKLY', 'Every week'], ['FREQ=WEEKLY;INTERVAL=2', 'Every 2 weeks'], ['FREQ=MONTHLY', 'Every month'], ['FREQ=YEARLY', 'Every year']] as const;
+export function often(h: Hit) {
+  if (!h.repeats) return 'Does not repeat';
+  const part = (name: string) => new RegExp(`(?:^|;)${name}=([^;]*)`, 'i').exec(h.rule)?.[1]?.toUpperCase(), n = Number(part('INTERVAL') ?? 1), word = ({ DAILY: 'day', WEEKLY: 'week', MONTHLY: 'month', YEARLY: 'year' } as Record<string, string>)[part('FREQ') ?? ''];
+  return !word || /BY(SETPOS|MONTH|YEARDAY|WEEKNO|HOUR)/i.test(h.rule) ? 'Repeats' : n === 1 ? `Every ${word}` : `Every ${n} ${word}s`;
 }
 
 // The ribbons of one week: each gets the first row that is free, and long ones come first.

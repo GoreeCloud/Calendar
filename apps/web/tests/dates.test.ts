@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { clock, dateInput, dayOf, near, otherMonth, parts, readDate, readTime, readWall, short, wallText, weekOf, weeksOf } from '../src/lib/dates.ts';
-import { blocks, lastDay, long, ribbons, when, type Hit } from '../src/lib/events.ts';
+import { blocks, lastDay, long, often, ribbons, when, type Hit } from '../src/lib/events.ts';
 
 const at = (text: string) => readWall(text);
-const hit = (uid: string, start: string, end: string, wholeDay = false): Hit => ({ key: `${uid}/${start}`, owner: 'A', uid, title: uid, place: '', start: at(start), end: at(end), wholeDay, repeats: false, occurrence: '', cancelled: false, busy: true });
+const hit = (uid: string, start: string, end: string, wholeDay = false): Hit => ({ key: `${uid}/${start}`, owner: 'A', uid, title: uid, place: '', notes: '', start: at(start), end: at(end), wholeDay, repeats: false, rule: '', occurrence: '', cancelled: false, busy: true });
 
 test('days and weeks', () => {
   assert.deepEqual(parts(dayOf(2028, 2, 29)), { year: 2028, month: 2, day: 29 }); assert.deepEqual(parts(dayOf(1969, 12, 31)), { year: 1969, month: 12, day: 31 });
@@ -17,6 +17,11 @@ test('what is read and written', () => {
   assert.equal(dateInput(readDate('2027-01-14')!), '2027-01-14'); assert.equal(readDate('tomorrow'), undefined); assert.equal(readTime('09:30'), 570); assert.equal(readTime(''), undefined);
   assert.deepEqual([0, 570, 720, 1439].map(clock), ['12 AM', '9:30 AM', '12 PM', '11:59 PM']); assert.equal(short(780), '1p');
   assert.deepEqual([-1, 0, 1, 4].map((n) => near(dayOf(2027, 1, 14) + n, dayOf(2027, 1, 14))), ['Yesterday', 'Today', 'Tomorrow', 'Monday']);
+});
+test('how an event repeats, in words', () => {
+  const said = (rule: string) => often({ ...hit('a', '20270114T090000', '20270114T100000'), repeats: true, rule });
+  assert.deepEqual(['FREQ=WEEKLY;COUNT=4', 'INTERVAL=2;FREQ=WEEKLY;BYDAY=MO', 'freq=daily', 'FREQ=MONTHLY;BYDAY=1MO;BYSETPOS=1', 'FREQ=YEARLY;BYMONTH=3', 'FREQ=HOURLY', ''].map(said), ['Every week', 'Every 2 weeks', 'Every day', 'Repeats', 'Repeats', 'Repeats', 'Repeats']);
+  assert.equal(often(hit('a', '20270114T090000', '20270114T100000')), 'Does not repeat');
 });
 test('the end of a day belongs to that day', () => {
   const late = hit('late', '20270114T200000', '20270115T000000'); assert.equal(lastDay(late), dayOf(2027, 1, 14)); assert.equal(long(late), false);
