@@ -1,12 +1,12 @@
 # GoreeCloud Calendar
 
-Your time. Your plans. Your privacy.
+Everyone's plans, one calendar.
 
 A planned native, open-source, self-hosted calendar, appointment scheduling, availability and task time-planning platform, built to interoperate with CalDAV and GoreeCloud DAV. No ads, paid tiers or required hosted service.
 
 **Status: development foundation; no application, release, deployment or usable runtime.**
 
-What exists is a tested core in Codi: dates, free time, repeating events, time zones, and events in iCalendar files. It has no screens, server or storage yet, and is tested on Linux only. See [what works](docs/IMPLEMENTED%20FEATURES.md), [how it behaves](docs/CORE%20FOUNDATION.md) and [how to test it](docs/TESTING.md).
+What exists is a tested core in Codi: dates, free time, repeating events, time zones, and events in iCalendar files. The calendars of several people can be looked at together, also in a web page. It has no screens, server or storage yet. See [what works](docs/IMPLEMENTED%20FEATURES.md), [how it behaves](docs/CORE%20FOUNDATION.md) and [how to test it](docs/TESTING.md).
 
 ## Documents
 - [Architecture](docs/ARCHITECTURE.md)
@@ -33,4 +33,4 @@ What exists is a tested core in Codi: dates, free time, repeating events, time z
 ## License
 AGPL-3.0-or-later for original project material. No third-party source imported.
 
-Internal document revision: rev.3. External version: 0.1.0. Last edited: 2026-12-27T14:30:17+00:00.
+Internal document revision: rev.4. External version: 0.1.0. Last edited: 2027-01-02T07:40:25+00:00.

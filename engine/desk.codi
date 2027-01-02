@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// What the page shows: the calendars of several people on one desk.
+//
+// This is the only part that a web page or an app talks to. It is built as a library, and it has no permissions: it gets
+// calendar files as text and answers with text. Everything about time is decided here, and never by the clock or the time
+// zone of the browser. Times go in and out as the wall clock of the person who looks, such as `20270114T090000`.
+use calendar
+use event
+use ical
+use recurrence
+use std.json
+use zone
+
+// What one answer may hold. A page that asks for more asks for too much at once.
+const MOST = 5000
+const MOST_PEOPLE = 64
+
+struct Shelf { owner: Text, book: event.Book }
+pub struct Desk { viewer: zone.Zone, shelves: List[Shelf] }
+
+// `file` is a calendar file with the time zone of the person who looks.
+export fn Desk.new(file: Text) -> Desk! {
+    for c in try ical.parse(file) {
+        for z in c.components { if z.name == "VTIMEZONE" { return Desk { viewer: try zone.read(z), shelves: [] } } }
+    }
+    fail "there is no time zone in this file"
+}
+// Puts a calendar on the desk. If the owner has one already, the new one takes its place.
+export fn Desk.put(var d: Desk, owner: Text, file: Text) -> ! {
+    if owner == "" { fail "a calendar needs an owner" }
+    let parts = try ical.parse(file)
+    if parts.len != 1 { fail "this should be one calendar, and it is {parts.len}" }
+    let shelf = Shelf { owner: owner, book: try event.read(parts[0], [d.viewer]) }
+    for i in 0..d.shelves.len {
+        if d.shelves[i].owner == owner {
+            d.shelves[i] = shelf
+            return
+        }
+    }
+    if d.shelves.len >= MOST_PEOPLE { fail "there are too many calendars" }
+    d.shelves.push(shelf)
+}
+export fn Desk.take(var d: Desk, owner: Text) {
+    d.shelves = d.shelves.filter(fn(s) = s.owner != owner)
+}
+
+fn Desk.moment(d: Desk, wall: Text) -> Int! {
+    let m = try recurrence.parse_moment(wall)
+    if m.clock == recurrence.Clock.Utc { fail "a time of the wall clock has no Z at the end" }
+    return (try d.viewer.answer(m.at)).at
+}
+fn Desk.wall(d: Desk, at: Int) -> Text! = try (recurrence.Moment { at: at + (try d.viewer.ahead(at)), clock: recurrence.Clock.Floating }).text()
+
+struct Hit { shelf: Int, seen: event.Occurrence }
+fn trouble(owner: Text, p: event.Problem) -> json.Json = json.Json.Object([json.field("owner", json.Json.Text(owner)), json.field("uid", json.Json.Text(p.uid)), json.field("why", json.Json.Text(p.why))])
+
+// All that happens from one time to another, in order, as JSON. What can not be read is named under `problems`.
+export fn Desk.look(d: Desk, from: Text, to: Text) -> Text! {
+    let a = try d.moment(from)
+    let z = try d.moment(to)
+    var hits: List[Hit] = []
+    var problems: List[json.Json] = []
+    for i in 0..d.shelves.len {
+        let s = d.shelves[i]
+        let view = try s.book.between(d.viewer, a, z, MOST)
+        for p in s.book.problems { problems.push(trouble(s.owner, p)) }
+        for p in view.problems { problems.push(trouble(s.owner, p)) }
+        for o in view.occurrences { hits.push(Hit { shelf: i, seen: o }) }
+        if hits.len > MOST { fail "there are more than {MOST} events" }
+    }
+    var found: List[json.Json] = []
+    for h in hits.sorted_by(fn(x, y) = x.seen.start < y.seen.start or (x.seen.start == y.seen.start and (x.seen.finish > y.seen.finish or (x.seen.finish == y.seen.finish and x.shelf < y.shelf)))) {
+        let s = d.shelves[h.shelf]
+        let e = s.book.events[h.seen.event]
+        found.push(json.Json.Object([
+            json.field("owner", json.Json.Text(s.owner)),
+            json.field("uid", json.Json.Text(e.uid)),
+            json.field("title", json.Json.Text(e.title)),
+            json.field("place", json.Json.Text(e.place)),
+            json.field("start", json.Json.Text(try d.wall(h.seen.start))),
+            json.field("end", json.Json.Text(try d.wall(h.seen.finish))),
+            json.field("wholeDay", json.Json.Bool(h.seen.whole_day)),
+            json.field("busy", json.Json.Bool(e.busy and not e.cancelled)),
+            json.field("repeats", json.Json.Bool(e.repeats)),
+            json.field("cancelled", json.Json.Bool(e.cancelled))
+        ]))
+    }
+    return json.write(json.Json.Object([json.field("events", json.Json.List(found)), json.field("problems", json.Json.List(problems))]), 0)
+}
+
+// When nobody on the desk has plans, for at least so many minutes, as JSON.
+//
+// If one calendar can not be read completely, this fails. A page must never say that everyone is free when it does not know.
+export fn Desk.together(d: Desk, from: Text, to: Text, minutes: Int) -> Text! {
+    if d.shelves.len == 0 { fail "there is no calendar yet" }
+    if minutes < 1 or minutes > 1440 { fail "ask for 1 to 1440 minutes" }
+    let a = try d.moment(from)
+    let z = try d.moment(to)
+    var free = [try calendar.interval(a, z)]
+    for s in d.shelves { free = both(free, try s.book.free_times(d.viewer, a, z, MOST)) }
+    var out: List[json.Json] = []
+    for f in free {
+        if f.end - f.start >= minutes * 60 { out.push(json.Json.Object([json.field("start", json.Json.Text(try d.wall(f.start))), json.field("end", json.Json.Text(try d.wall(f.end)))])) }
+    }
+    return json.write(json.Json.List(out), 0)
+}
+// What two lists have in common. Both are in order, and nothing in them overlaps.
+fn both(a: List[calendar.Interval], b: List[calendar.Interval]) -> List[calendar.Interval] {
+    var out: List[calendar.Interval] = []
+    var i = 0
+    var k = 0
+    while i < a.len and k < b.len {
+        let start = if a[i].start > b[k].start { a[i].start } else { b[k].start }
+        let end = if a[i].end < b[k].end { a[i].end } else { b[k].end }
+        if start < end { out.push(calendar.Interval { start: start, end: end }) }
+        if a[i].end < b[k].end { i += 1 } else { k += 1 }
+    }
+    return out
+}
+
+const ZONE = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VTIMEZONE\nTZID:America/Chicago\nBEGIN:STANDARD\nDTSTART:20071104T020000\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0600\nEND:STANDARD\nBEGIN:DAYLIGHT\nDTSTART:20070311T020000\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\nTZOFFSETFROM:-0600\nTZOFFSETTO:-0500\nEND:DAYLIGHT\nEND:VTIMEZONE\nEND:VCALENDAR\n"
+fn file(events: Text) -> Text = "BEGIN:VCALENDAR\nVERSION:2.0\n{events}END:VCALENDAR\n"
+fn plan(uid: Text, title: Text, start: Text, end: Text) -> Text = "BEGIN:VEVENT\nUID:{uid}\nSUMMARY:{title}\nDTSTART;TZID=America/Chicago:{start}\nDTEND;TZID=America/Chicago:{end}\nEND:VEVENT\n"
+fn desk() -> Desk! {
+    var d = try Desk.new(ZONE)
+    try d.put("Robin", file(plan("r1", "Team call", "20270114T090000", "20270114T100000")))
+    try d.put("Mia", file(plan("m1", "Art show", "20270114T140000", "20270114T160000")))
+    try d.put("Everyone", file(plan("e1", "Taco night", "20270114T183000", "20270114T193000")))
+    return d
+}
+fn said(d: Desk, from: Text, to: Text, minutes: Int) -> Text = d.together(from, to, minutes) catch why { why }
+
+test "several people on one desk, in order" {
+    let text = try (try desk()).look("20270114T000000", "20270115T000000")
+    expect text.find("Team call") < text.find("Art show") and text.find("Art show") < text.find("Taco night")
+    expect text.contains("\"owner\": \"Mia\"") and text.contains("\"start\": \"20270114T140000\", \"end\": \"20270114T160000\"")
+    expect text.ends_with("\"problems\": []\}")
+}
+test "when everyone is free" {
+    let d = try desk()
+    expect said(d, "20270114T120000", "20270114T210000", 30) == "[\{\"start\": \"20270114T120000\", \"end\": \"20270114T140000\"\}, \{\"start\": \"20270114T160000\", \"end\": \"20270114T183000\"\}, \{\"start\": \"20270114T193000\", \"end\": \"20270114T210000\"\}]"
+    expect said(d, "20270114T120000", "20270114T210000", 121) == "[\{\"start\": \"20270114T160000\", \"end\": \"20270114T183000\"\}]"
+    expect said(d, "20270114T140000", "20270114T160000", 1) == "[]"
+}
+test "nobody is called free when a calendar can not be read" {
+    var d = try desk()
+    try d.put("Sam", file("BEGIN:VEVENT\nUID:bad\nDTSTART:wrong\nEND:VEVENT\n"))
+    expect said(d, "20270114T120000", "20270114T210000", 30) == "availability is incomplete"
+    expect (try d.look("20270114T000000", "20270115T000000")).contains("\"owner\": \"Sam\", \"uid\": \"bad\"")
+    d.take("Sam")
+    expect said(d, "20270114T120000", "20270114T210000", 30).starts_with("[\{")
+}
+test "a calendar takes the place of the one before, or leaves" {
+    var d = try desk()
+    try d.put("Mia", file(plan("m2", "Swim", "20270114T170000", "20270114T180000")))
+    let text = try d.look("20270114T000000", "20270115T000000")
+    expect text.contains("Swim") and not text.contains("Art show")
+    expect refused(var d, "not a calendar") != ""
+    expect (try d.look("20270114T000000", "20270115T000000")).contains("Swim")
+}
+test "the hours are those of the wall, also when the clocks change" {
+    var d = try Desk.new(ZONE)
+    try d.put("Sam", file("BEGIN:VEVENT\nUID:s\nSUMMARY:Call\nDTSTART:20270314T150000Z\nDTEND:20270314T160000Z\nEND:VEVENT\n"))
+    expect (try d.look("20270314T000000", "20270315T000000")).contains("\"start\": \"20270314T100000\"")
+    // That day has 23 hours, and the free time does not invent the missing one.
+    expect said(d, "20270314T000000", "20270315T000000", 1).contains("\"start\": \"20270314T000000\", \"end\": \"20270314T100000\"")
+}
+test "what makes no sense is refused" {
+    var d = try Desk.new(ZONE)
+    expect said(d, "20270114T120000", "20270114T210000", 30) == "there is no calendar yet"
+    try d.put("Sam", file(""))
+    expect said(d, "20270114T120000", "20270114T210000", 0) == "ask for 1 to 1440 minutes"
+    expect said(d, "20270114T210000", "20270114T120000", 30) == "empty or reversed interval"
+    expect said(d, "20270114T120000Z", "20270114T210000", 30) == "a time of the wall clock has no Z at the end"
+    let no_zone = said_new(file(""))
+    expect no_zone == "there is no time zone in this file"
+}
+fn said_new(t: Text) -> Text {
+    let d = Desk.new(t) catch why { return why }
+    return "{d.shelves.len}"
+}
+fn refused(var d: Desk, text: Text) -> Text {
+    d.put("Mia", text) catch why { return why }
+    return ""
+}

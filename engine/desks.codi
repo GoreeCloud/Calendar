@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The desk as a program, to compare it with the same desk in a web page. See `tests/desk_web.mjs`.
+//
+// The input has parts with a line `====` between them: a file with the time zone, `FROM TO MINUTES`, and then for each
+// person the name and the calendar file.
+use desk
+
+fn main() -> ! uses io {
+    let parts = (try read_input()).split("\n====\n")
+    let q = parts[1].split(" ")
+    if q.len != 3 or parts.len % 2 != 0 { fail "expected a zone, FROM TO MINUTES, and two parts for each person" }
+    var d = try desk.Desk.new(parts[0])
+    for i in 1..(parts.len / 2) { try d.put(parts[i * 2], parts[i * 2 + 1]) }
+    print(d.look(q[0], q[1]) catch why { "error: {why}" })
+    print(d.together(q[0], q[1], try q[2].parse_int()) catch why { "error: {why}" })
+}

@@ -17,15 +17,15 @@ jobs:
         run: |
           git init "$RUNNER_TEMP/codi"
           git -C "$RUNNER_TEMP/codi" remote add origin https://github.com/GoreeCloud/codi.git
-          git -C "$RUNNER_TEMP/codi" fetch --depth 1 origin 1f050263a2e5f610f72a16bbd9b139dda830c873
+          git -C "$RUNNER_TEMP/codi" fetch --depth 1 origin de07d11f18789e9cb011c2ba0255356a3fe575f5
           git -C "$RUNNER_TEMP/codi" checkout --detach FETCH_HEAD
-          test "$(git -C "$RUNNER_TEMP/codi" rev-parse HEAD)" = 1f050263a2e5f610f72a16bbd9b139dda830c873
+          test "$(git -C "$RUNNER_TEMP/codi" rev-parse HEAD)" = de07d11f18789e9cb011c2ba0255356a3fe575f5
           rustup toolchain install 1.97.0 --profile minimal
           cargo +1.97.0 build --locked --release --manifest-path "$RUNNER_TEMP/codi/Cargo.toml"
       - name: Test calendar foundation
         run: |
           C="$RUNNER_TEMP/codi/target/release/codi"
-          for f in calendar recurrence ical zone event expand zones events; do
+          for f in calendar recurrence ical zone event desk expand zones events desks; do
             "$C" format --check "engine/$f.codi"
             "$C" check "engine/$f.codi"
           done
@@ -34,6 +34,7 @@ jobs:
           "$C" test engine/ical.codi --check-memory
           "$C" test engine/zone.codi --check-memory
           "$C" test engine/event.codi --check-memory
+          "$C" test engine/desk.codi --check-memory
       - name: Compare recurrence with the answers of python-dateutil
         run: |
           "$RUNNER_TEMP/codi/target/release/codi" build engine/expand.codi -o "$RUNNER_TEMP/expand"
@@ -46,3 +47,15 @@ jobs:
         run: |
           "$RUNNER_TEMP/codi/target/release/codi" build engine/events.codi -o "$RUNNER_TEMP/events"
           python3 tests/events_compare.py check tests/events_answers.txt "$RUNNER_TEMP/events"
+      - name: Build the engine for web pages
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          C="$RUNNER_TEMP/codi/target/release/codi"
+          "$C" build engine/desk.codi --library --target web -o "$RUNNER_TEMP/web"
+          "$C" build engine/desks.codi -o "$RUNNER_TEMP/desks"
+      - name: Compare the page with the program
+        run: |
+          node tests/desk_web.mjs "$RUNNER_TEMP/web" "$RUNNER_TEMP/desks"
+          node tests/desk_web.mjs "$RUNNER_TEMP/web" "$RUNNER_TEMP/desks" "$GITHUB_RUN_ID" 200
+      - name: Run the engine in a real browser
+        run: node tests/desk_page.mjs "$RUNNER_TEMP/web"
