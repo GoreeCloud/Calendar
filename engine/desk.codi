@@ -15,6 +15,8 @@ use zone
 const MOST = 5000
 const MOST_PEOPLE = 64
 
+const EMPTY = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//GoreeCloud//Calendar//EN\r\nEND:VCALENDAR\r\n"
+
 struct Shelf { owner: Text, book: event.Book }
 pub struct Desk { viewer: zone.Zone, shelves: List[Shelf] }
 
@@ -44,6 +46,52 @@ export fn Desk.take(var d: Desk, owner: Text) {
     d.shelves = d.shelves.filter(fn(s) = s.owner != owner)
 }
 
+// Adds an event, or takes it instead of the one with the same UID. `start` and `end` are both times of the wall clock, or
+// both days such as `20270116`; the end is the first day after it. `now` is a moment in UTC, such as `20270114T191800Z`.
+export fn Desk.add(var d: Desk, owner: Text, uid: Text, title: Text, place: Text, start: Text, end: Text, now: Text) -> ! {
+    if title.trim() == "" { fail "an event needs a title" }
+    let made = try recurrence.parse_moment(now)
+    if made.clock != recurrence.Clock.Utc { fail "`now` is a moment in UTC, with a Z at the end" }
+    let from = try d.time(start)
+    let to = try d.time(end)
+    if from.clock != to.clock { fail "the start and the end are of different kinds" }
+    if from.at >= to.at { fail "the end has to be after the start" }
+    var c = try event.new_event(uid, title.trim(), from, to, made.at)
+    event.set_text(var c, "LOCATION", place.trim())
+    for i in 0..d.shelves.len {
+        if d.shelves[i].owner == owner {
+            d.shelves[i].book = try d.shelves[i].book.with(c)
+            return
+        }
+    }
+    try d.put(owner, EMPTY)
+    let last = d.shelves.len - 1
+    d.shelves[last].book = try d.shelves[last].book.with(c)
+}
+// Takes an event away, with all of its occurrences.
+export fn Desk.remove(var d: Desk, owner: Text, uid: Text) -> ! {
+    for i in 0..d.shelves.len {
+        if d.shelves[i].owner == owner {
+            d.shelves[i].book = try d.shelves[i].book.without(uid)
+            return
+        }
+    }
+    fail "there is no calendar of {owner}"
+}
+// What the clock on the wall shows at a moment in UTC.
+export fn Desk.clock(d: Desk, moment: Text) -> Text! {
+    let m = try recurrence.parse_moment(moment)
+    if m.clock != recurrence.Clock.Utc { fail "a moment is in UTC, with a Z at the end" }
+    return try d.wall(m.at)
+}
+// The calendar of one person as a file, with all that was in it before and is not understood here.
+export fn Desk.file(d: Desk, owner: Text) -> Text! = try (try d.shelves.find(fn(s) = s.owner == owner).or_fail("there is no calendar of {owner}")).book.source.text()
+
+fn Desk.time(d: Desk, wall: Text) -> event.Time! {
+    let m = try recurrence.parse_moment(wall)
+    if m.clock == recurrence.Clock.Utc { fail "a time of the wall clock has no Z at the end" }
+    return event.Time { at: m.at, clock: m.clock, zone: if m.clock == recurrence.Clock.Day { "" } else { d.viewer.id } }
+}
 fn Desk.moment(d: Desk, wall: Text) -> Int! {
     let m = try recurrence.parse_moment(wall)
     if m.clock == recurrence.Clock.Utc { fail "a time of the wall clock has no Z at the end" }
@@ -162,6 +210,7 @@ test "the hours are those of the wall, also when the clocks change" {
     var d = try Desk.new(ZONE)
     try d.put("Sam", file("BEGIN:VEVENT\nUID:s\nSUMMARY:Call\nDTSTART:20270314T150000Z\nDTEND:20270314T160000Z\nEND:VEVENT\n"))
     expect (try d.look("20270314T000000", "20270315T000000")).contains("\"start\": \"20270314T100000\"")
+    expect (try d.clock("20270314T075959Z")) == "20270314T015959" and (try d.clock("20270314T080000Z")) == "20270314T030000"
     // That day has 23 hours, and the free time does not invent the missing one.
     expect said(d, "20270314T000000", "20270315T000000", 1).contains("\"start\": \"20270314T000000\", \"end\": \"20270314T100000\"")
 }
@@ -181,5 +230,51 @@ fn said_new(t: Text) -> Text {
 }
 fn refused(var d: Desk, text: Text) -> Text {
     d.put("Mia", text) catch why { return why }
+    return ""
+}
+
+const NOW = "20270114T191800Z"
+fn adding(var d: Desk, owner: Text, title: Text, start: Text, end: Text) -> Text {
+    d.add(owner, "new", title, "At home", start, end, NOW) catch why { return why }
+    return "added"
+}
+test "an event is added, and everyone is busy then" {
+    var d = try desk()
+    expect adding(var d, "Everyone", " Pizza, and a movie ", "20270114T163000", "20270114T181500") == "added"
+    let text = try d.look("20270114T000000", "20270115T000000")
+    expect text.contains("\"title\": \"Pizza, and a movie\", \"place\": \"At home\", \"start\": \"20270114T163000\"")
+    expect said(d, "20270114T160000", "20270114T183000", 31) == "[]"
+    // The same UID again is a change, not a second event.
+    expect adding(var d, "Everyone", "Pizza", "20270114T160000", "20270114T163000") == "added"
+    expect not (try d.look("20270114T000000", "20270115T000000")).contains("movie")
+    try d.remove("Everyone", "new")
+    expect said(d, "20270114T160000", "20270114T183000", 150).starts_with("[\{")
+}
+test "the first event makes a calendar, and it can be saved and read again" {
+    var d = try Desk.new(ZONE)
+    expect adding(var d, "Sam", "Trip", "20270116", "20270119") == "added"
+    let saved = try d.file("Sam")
+    expect saved.contains("DTSTART;VALUE=DATE:20270116") and saved.ends_with("END:VCALENDAR\r\n")
+    var again = try Desk.new(ZONE)
+    try again.put("Sam", saved)
+    expect (try again.look("20270110T000000", "20270120T000000")) == (try d.look("20270110T000000", "20270120T000000"))
+    expect adding(var d, "Sam", "Call", "20270114T090000", "20270114T093000") == "added"
+    // A file tells every zone that it names, so other programs can read it.
+    expect (try d.file("Sam")).contains("TZID:America/Chicago")
+}
+test "an event that makes no sense is refused, and nothing changes" {
+    var d = try desk()
+    let before = try d.file("Mia")
+    expect adding(var d, "Mia", " ", "20270114T160000", "20270114T163000") == "an event needs a title"
+    expect adding(var d, "Mia", "Back", "20270114T160000", "20270114T160000") == "the end has to be after the start"
+    expect adding(var d, "Mia", "Mixed", "20270114", "20270114T160000") == "the start and the end are of different kinds"
+    expect adding(var d, "Mia", "Zoned", "20270114T160000Z", "20270114T170000Z") == "a time of the wall clock has no Z at the end"
+    expect adding(var d, "", "Nobody", "20270114T160000", "20270114T170000") == "a calendar needs an owner"
+    expect (try d.file("Mia")) == before
+    let gone = taken(var d, "Mia", "nothing")
+    expect gone != "" and (try d.file("Mia")) == before
+}
+fn taken(var d: Desk, owner: Text, uid: Text) -> Text {
+    d.remove(owner, uid) catch why { return why }
     return ""
 }

@@ -59,3 +59,19 @@ jobs:
           node tests/desk_web.mjs "$RUNNER_TEMP/web" "$RUNNER_TEMP/desks" "$GITHUB_RUN_ID" 200
       - name: Run the engine in a real browser
         run: node tests/desk_page.mjs "$RUNNER_TEMP/web"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Build and check the web app
+        working-directory: apps/web
+        run: |
+          npm ci --ignore-scripts
+          npm audit --audit-level=high
+          CODI="$RUNNER_TEMP/codi/target/release/codi" npm run engine
+          npm run check
+          npm run build
+      - name: Use the web app in Chrome, Firefox and WebKit
+        working-directory: apps/web
+        run: |
+          npx --no-install playwright-core install --with-deps chromium firefox webkit
+          npm test
