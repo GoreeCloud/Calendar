@@ -1,8 +1,14 @@
 # Changelogs
 
-Internal document revision: rev.3. External version: 0.1.0. Last edited: 2026-12-27T14:50:11+00:00.
+Internal document revision: rev.4. External version: 0.1.0. Last edited: 2027-01-02T07:40:25+00:00.
 
 There is no application release yet. These are changes to the source.
+
+## 2027-01-02
+
+- **Several people together:** one place for a page to ask what happens for everybody, and when everyone is free. It is built for web pages, and tested in a real browser.
+- **Free time of one calendar** ([#8](https://github.com/GoreeCloud/Calendar/pull/8)): only the gaps, without titles, and never from an incomplete calendar.
+- **Codi 0.0.35** builds the engine now. It repairs a fault with loops that never end, in programs for browsers.
 
 ## 2026-12-27
 

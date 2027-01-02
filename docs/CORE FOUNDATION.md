@@ -1,6 +1,6 @@
 # Core foundation
 
-Internal document revision: rev.4. External version: 0.1.0. Last edited: 2026-12-29T00:54:57+00:00.
+Internal document revision: rev.5. External version: 0.1.0. Last edited: 2027-01-02T07:40:25+00:00.
 
 What the Calendar core does today, how it behaves and what it leaves to others. Everything here is original Codi code. No third-party source is imported.
 
@@ -11,9 +11,10 @@ What the Calendar core does today, how it behaves and what it leaves to others. 
 | `engine/ical.codi` | The outer form of an iCalendar file: lines, parameters and parts |
 | `engine/zone.codi` | Time zones, and the starts of an event in one |
 | `engine/event.codi` | The events in a file, when they happen, and changing them |
-| `engine/expand.codi`, `engine/zones.codi`, `engine/events.codi` | Small programs for the tests: they answer one question on each line |
+| `engine/desk.codi` | The calendars of several people together. The only part that a page or an app talks to |
+| `engine/expand.codi`, `engine/zones.codi`, `engine/events.codi`, `engine/desks.codi` | Small programs for the tests: they answer one question on each line |
 
-The compiler is Codi 0.0.32 at commit `1f050263a2e5f610f72a16bbd9b139dda830c873`. CI builds it from source.
+The compiler is Codi 0.0.35 at commit `de07d11f18789e9cb011c2ba0255356a3fe575f5`. CI builds it from source.
 
 ## Dates
 
@@ -73,12 +74,24 @@ The engine reads the value of an RRULE and lists the starts of an event in a win
 - **Changing:** add, change and remove an event, change one occurrence, or leave one out. Each change gives a new calendar and keeps the old one, so it can be undone. An event that could not be saved and read back the same is refused.
 - **Bounded:** 50,000 events in a file, 10,000 occurrences of one event and 100,000 of all in one question. Each event has a limit on work, and all share one too. An event that is too much, such as one that repeats every second, is named, and the others are shown.
 
+### Free time of one calendar
+
+`Book.free_times` gives only the gaps, in UTC and without titles. Cancelled events, events that are marked as free, and events without a length keep nobody busy. If anything in the calendar can't be read, or the answer would be incomplete, it fails and says nothing else. The caller has to check who may ask.
+
+## Several people on one desk
+
+`engine/desk.codi` is built as a library, for web pages and apps. It has no permissions: no files, no network and no clock. It gets calendar files as text, and answers with JSON.
+
+- **`Desk.new`** takes a file with the time zone of the person who looks. The zone of the browser is never used.
+- **`put` and `take`** add the calendar of a person, change it or take it away. A file that can't be read changes nothing.
+- **`look`** says what happens from one time to another, for everybody, in order. Events that can't be read are named.
+- **`together`** says when nobody has plans, for at least so many minutes. If one calendar can't be read completely, it fails: a page must never say that everyone is free when it does not know.
+- **Times** are those of the wall clock, such as `20270114T090000`.
+- **Bounded:** 64 calendars, and 5,000 events in one answer.
+
 ## Not built
 
-Changing this and all later occurrences, reminders and guests, RDATE with a period, storage, DAV, reservations and screens. A zone that is known only by its name can't be used yet: Codi has no time zone database ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)). A local time is never quietly treated as UTC.
+Changing this and all later occurrences, reminders and guests, RDATE with a period, storage, DAV, reservations and screens. `engine/desk.codi` is ready for a page, but no page uses it yet. A zone that is known only by its name can't be used yet: Codi has no time zone database ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)). A local time is never quietly treated as UTC.
 
 [Testing](TESTING.md) says how all of this is checked.
 
-## Availability projection
-
-The branch adds `Book.free_times`, which projects only UTC half-open free intervals from actual event occurrences, excluding cancelled, transparent and zero-length events. Any unreadable book or incomplete expansion refuses availability with a generic error. The caller must authorize access, establish snapshot completeness and never treat an error as free time. No server endpoint or booking transaction is added. Local Codi event tests include overlap, privacy, truncation and malformed input; pinned CI must still qualify the exact revision.
