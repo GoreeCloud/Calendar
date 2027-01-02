@@ -2,7 +2,8 @@
 // Says what happens in calendars. Used to compare the engine with other programs.
 //
 // The input has one or more blocks: a calendar file, a line with `==== ZONE FROM TO`, and the next one. ZONE is the zone
-// of the person who looks. It has to be in the first file.
+// of the person who looks. It has to be in the first file. With ` reminders` at the end of the line, it says when somebody
+// is reminded of what.
 use event
 use ical
 use recurrence
@@ -13,11 +14,18 @@ fn utc(n: Int) -> Text! = try (recurrence.Moment { at: n, clock: recurrence.Cloc
 
 fn answer(file: Text, question: Text, zones: List[zone.Zone]) -> Text! {
     let q = question.split(" ")
-    if q.len != 3 { fail "expected ZONE FROM TO" }
+    let remind = q.len == 4 and q[3] == "reminders"
+    if q.len != 3 and not remind { fail "expected ZONE FROM TO" }
     let b = try event.read((try ical.parse(file))[0], [])
     let viewer = try zones.find(fn(z) = z.id == q[0]).or_fail("this zone is not in the first file")
     var out: List[Text] = []
     for p in b.problems { out.push("problem {p.uid}: {p.why}") }
+    if remind {
+        let all = try b.reminders(viewer, try at(q[1]), try at(q[2]), 10000)
+        for p in all.problems { out.push("problem {p.uid}: {p.why}") }
+        for r in all.reminders { out.push("{b.events[r.event].title}.{r.text}/{try utc(r.start)}/{try utc(r.at)}") }
+        return out.join(" ")
+    }
     let view = try b.between(viewer, try at(q[1]), try at(q[2]), 100000)
     for p in view.problems { out.push("problem {p.uid}: {p.why}") }
     for o in view.occurrences { out.push("{b.events[o.event].title}/{try utc(o.start)}/{try utc(o.finish)}") }

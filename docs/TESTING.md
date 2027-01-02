@@ -1,13 +1,14 @@
 # Testing and release requirements
 
-Internal document revision: rev.7. External version: 0.1.0. Last edited: 2027-01-02T12:47:36+00:00.
+Internal document revision: rev.8. External version: 0.1.0. Last edited: 2027-01-02T12:52:03+00:00.
 
 ## What is tested today
 
-- **64 test groups** in the six modules of `engine/`. They also check that all memory is released.
+- **71 test groups** in the six modules of `engine/`. They also check that all memory is released.
 - **1,000 random rules** compared with a reference in Python. `tests/recurrence_compare.py` makes the rules, and `tests/recurrence_answers.txt` holds the answers, so CI needs no extra package.
 - **2,419 questions about time zones** compared with Python's zoneinfo, which reads the IANA database. `tests/zones_compare.py` makes them for 18 places, 7 of them also written as rules and asked about until 2100. `tests/zones_answers.txt` holds the answers. On December 27, 2026, all 597 zones of the database (version 2026f) were compared, and 15,814 of 15,814 answers agreed. One of them is Cuba, whose yearly rule pauses: it keeps its summer clock from March 2026 to November 2027.
 - **400 random calendars** compared with recurring-ical-events 3.10.3, another program for calendar files. `tests/events_compare.py` makes them, and `tests/events_answers.txt` holds the answers. The other program finds the starts and matches changed occurrences. The ends are worked out by the script from the standard.
+- **300 random calendars with reminders** compared with answers that Python works out. `tests/reminders_compare.py` makes them, and `tests/reminders_answers.txt` holds the answers. On January 2, 2027, 10,000 more were compared once, and all agreed.
 - **10,000 random changes of repeating events** compared with recurring-ical-events 3.10.3. `tests/edits_compare.py` lets the engine change or remove one, this and later, or all, and the other program reads the file before and after. All agreed on January 2, 2027. It needs a Python package, so it is run by hand and not by CI.
 - **The engine in a page** compared with the same engine as a program. `tests/desk_web.mjs` makes calendars for up to four people, 240 rounds in each run, and works out the free times a second time in JavaScript, except around days when the clocks change.
 - **A real browser:** `tests/desk_page.mjs` loads the engine in Chrome, on a page that may load nothing from elsewhere.
@@ -30,6 +31,7 @@ codi build engine/zones.codi -o zones
 python3 tests/zones_compare.py check tests/zones_answers.txt ./zones
 codi build engine/events.codi -o events
 python3 tests/events_compare.py check tests/events_answers.txt ./events
+python3 tests/reminders_compare.py check tests/reminders_answers.txt ./events
 codi test engine/desk.codi --check-memory
 codi build engine/desk.codi --library --target web -o web
 codi build engine/desks.codi -o desks

@@ -1,11 +1,12 @@
 # Changelogs
 
-Internal document revision: rev.7. External version: 0.1.0. Last edited: 2027-01-02T12:47:36+00:00.
+Internal document revision: rev.8. External version: 0.1.0. Last edited: 2027-01-02T12:52:03+00:00.
 
 There is no application release yet. These are changes to the source.
 
 ## 2027-01-02
 
+- **Reminders:** the engine says when somebody is to be reminded, also over a change of the clocks. No app does it yet.
 - **The web app changes events:** everything about an event, for one day, for this and all later ones, or for all. Events can have notes, last whole days and repeat.
 - **A series can be changed** for one day, for this and all later ones, or for all, in the engine. 10,000 random changes agree with another program. Notes and repeating are in the part for pages too ([#11](https://github.com/GoreeCloud/Calendar/pull/11)).
 - **A web app to look at:** month, week, day, list, search, one event and new event, on phones and computers, in light and dark. Codi’s engine works in the browser, with an invented household. Nothing is sent or kept ([#10](https://github.com/GoreeCloud/Calendar/pull/10)).

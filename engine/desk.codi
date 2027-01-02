@@ -14,6 +14,7 @@ use zone
 // What one answer may hold. A page that asks for more asks for too much at once.
 const MOST = 5000
 const MOST_PEOPLE = 64
+const MOST_REMINDERS = 5000
 
 const EMPTY = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//GoreeCloud//Calendar//EN\r\nEND:VCALENDAR\r\n"
 
@@ -108,6 +109,31 @@ export fn Desk.change(var d: Desk, owner: Text, uid: Text, occurrence: Text, rea
     d.shelves[from].book = book
     if other >= 0 { d.shelves[other] = shelf } else { d.shelves.push(shelf) }
 }
+// When somebody is to be reminded, from one moment in UTC to another. `at` is a moment in UTC too, ready for a timer.
+export fn Desk.reminders(d: Desk, from: Text, to: Text) -> Text! {
+    let begin = try moment_now(from)
+    let end = try moment_now(to)
+    var out: List[json.Json] = []
+    var problems: List[json.Json] = []
+    for s in d.shelves {
+        let all = try s.book.reminders(d.viewer, begin, end, MOST_REMINDERS)
+        for p in all.problems { problems.push(json.Json.Object([json.field("owner", json.Json.Text(s.owner)), json.field("uid", json.Json.Text(p.uid)), json.field("why", json.Json.Text(p.why))])) }
+        for r in all.reminders {
+            let e = s.book.events[r.event]
+            out.push(json.Json.Object([
+                json.field("owner", json.Json.Text(s.owner)),
+                json.field("uid", json.Json.Text(e.uid)),
+                json.field("title", json.Json.Text(e.title)),
+                json.field("occurrence", json.Json.Text(try utc(r.key))),
+                json.field("start", json.Json.Text(try d.wall(r.start))),
+                json.field("at", json.Json.Text(try utc(r.at))),
+                json.field("text", json.Json.Text(r.text))
+            ]))
+        }
+    }
+    return json.write(json.Json.Object([json.field("reminders", json.Json.List(out)), json.field("problems", json.Json.List(problems))]), 0)
+}
+fn utc(at: Int) -> Text! = try (recurrence.Moment { at: at, clock: recurrence.Clock.Utc }).text()
 // Takes away one occurrence, this and all later ones, or the whole event.
 export fn Desk.remove(var d: Desk, owner: Text, uid: Text, occurrence: Text, reach: Text, now: Text) -> ! {
     let made = try moment_now(now)
@@ -140,7 +166,7 @@ fn Desk.empty(d: Desk, owner: Text) -> Shelf! {
 }
 fn moment_now(now: Text) -> Int! {
     let m = try recurrence.parse_moment(now)
-    if m.clock != recurrence.Clock.Utc { fail "`now` is a moment in UTC, with a Z at the end" }
+    if m.clock != recurrence.Clock.Utc { fail "a moment is in UTC, with a Z at the end" }
     return m.at
 }
 fn Desk.edit(d: Desk, title: Text, place: Text, notes: Text, start: Text, end: Text) -> event.Edit! {
@@ -205,7 +231,7 @@ export fn Desk.look(d: Desk, from: Text, to: Text) -> Text! {
             json.field("busy", json.Json.Bool(e.busy and not e.cancelled)),
             json.field("repeats", json.Json.Bool(s.book.repeats(e.uid))),
             json.field("rule", json.Json.Text(s.book.rule_of(e.uid))),
-            json.field("occurrence", json.Json.Text(try (recurrence.Moment { at: h.seen.key, clock: recurrence.Clock.Utc }).text())),
+            json.field("occurrence", json.Json.Text(try utc(h.seen.key))),
             json.field("cancelled", json.Json.Bool(e.cancelled))
         ]))
     }
@@ -417,4 +443,12 @@ test "a change that makes no sense is refused, and nothing changes" {
     expect changing(var d, "20270118T220000Z", "all", "Mia", "Dive", "20270119T090000", "20270119T080000") == "the end has to be after the start"
     expect removing(var d, "20270118T220000Z", "some") == "a change is for `one`, `later` or `all`"
     expect (try d.file("Mia")) + (try d.file("Everyone")) == before
+}
+test "a page asks when to remind" {
+    var d = try desk()
+    try d.put("Mia", file("BEGIN:VEVENT\nUID:m\nSUMMARY:Swim\nDTSTART;TZID=America/Chicago:20270114T160000\nBEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT30M\nDESCRIPTION:Towel\nEND:VALARM\nBEGIN:VALARM\nACTION:DISPLAY\nEND:VALARM\nEND:VEVENT\n"))
+    let text = try d.reminders("20270114T000000Z", "20270115T000000Z")
+    expect text == "\{\"reminders\": [\{\"owner\": \"Mia\", \"uid\": \"m\", \"title\": \"Swim\", \"occurrence\": \"20270114T220000Z\", \"start\": \"20270114T160000\", \"at\": \"20270114T213000Z\", \"text\": \"Towel\"}], \"problems\": [\{\"owner\": \"Mia\", \"uid\": \"m\", \"why\": \"a reminder has no TRIGGER\"}]}"
+    let wrong = d.reminders("20270114T000000", "20270115T000000Z") catch why { why }
+    expect wrong == "a moment is in UTC, with a Z at the end"
 }

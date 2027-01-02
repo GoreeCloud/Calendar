@@ -47,6 +47,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/codi/target/release/codi" build engine/events.codi -o "$RUNNER_TEMP/events"
           python3 tests/events_compare.py check tests/events_answers.txt "$RUNNER_TEMP/events"
+          python3 tests/reminders_compare.py check tests/reminders_answers.txt "$RUNNER_TEMP/events"
       - name: Build the engine for web pages
         run: |
           sudo apt-get update && sudo apt-get install -y clang lld
