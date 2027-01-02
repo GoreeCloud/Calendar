@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// A small program to try `dav.codi`: a calendar in a database on this computer, in step with a CalDAV server.
+//
+//   keep DATABASE URL USER sync          asks the server, and sends what waits; the password is in CALENDAR_PASSWORD
+//   keep DATABASE URL USER show          prints the calendar
+//   keep DATABASE URL USER take FILE     the calendar is now as in FILE
+//   keep DATABASE URL USER clashes       prints what a person has to decide
+//   keep DATABASE URL USER settle FILE mine|theirs|both UID
+use dav
+use std.sqlite
+use store
+
+fn main() -> ! uses io, env, fs, net.connect, clock, secrets {
+    let a = args()
+    if a.len < 4 { fail "keep DATABASE URL USER sync|show|take|clashes|settle" }
+    try sqlite.open(a[0], fn(db) -> ! {
+        try store.prepare(db)
+        let id = try store.calendar(db, a[1])
+        if a[3] == "sync" {
+            let r = try dav.keep_up(db, id, dav.Place { url: a[1], user: a[2], password: secret(env_var("CALENDAR_PASSWORD").otherwise("")), trust: "" }, a.len == 5 and a[4] == "sure")
+            print("{r.came} came, {r.sent} sent, {r.state}")
+            return
+        }
+        var k = try store.load(db, id)
+        match a[3] {
+            "show" => print(try k.sync.file()),
+            "clashes" => print(k.sync.clashes()),
+            "take" => {
+                let n = try k.sync.take(try k.sync.file(), try read_file(a[4]))
+                try store.save(db, id, var k)
+                print("{n} changes")
+            },
+            "settle" => {
+                try k.sync.settle(a[4], a[5], a[6])
+                try store.save(db, id, var k)
+            },
+            _ => fail "sync, show, take, clashes or settle"
+        }
+    })
+}

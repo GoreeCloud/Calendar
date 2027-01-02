@@ -1,6 +1,6 @@
 # Core foundation
 
-Internal document revision: rev.8. External version: 0.1.0. Last edited: 2027-01-02T13:41:15+00:00.
+Internal document revision: rev.9. External version: 0.1.0. Last edited: 2027-01-02T14:00:34+00:00.
 
 What the Calendar core does today, how it behaves and what it leaves to others. Everything here is original Codi code. No third-party source is imported.
 
@@ -88,6 +88,16 @@ The engine reads the value of an RRULE and lists the starts of an event in a win
 - **What can't be read or is refused** is named, doesn't stop the rest, and is not overwritten.
 - **One case where too much is better than too little:** if a device never hears that its new event arrived, and somebody else deletes the event in the meantime, the device sends it again.
 
+### The connection to a CalDAV server
+
+`engine/dav.codi` is the part that asks. It keeps a calendar in a database (`store.codi`) in step with a CalDAV server. `caldav.codi` holds the questions and reads the answers, with a strict reader for XML (`xml.codi`) that takes no document types.
+
+- **It asks only for what has changed** (RFC 6578), and for 50 files in one go. A server without such lists is asked for everything.
+- **Each step is saved at once or not at all.** If the program stops, it goes on from there the next time.
+- **A password is only sent encrypted,** or to the same computer. Another address, or an answer about another place, is refused.
+- **It follows no redirect,** so a password never goes to an address that nobody named.
+- **Limits:** it finds no calendars by itself yet, and works with one user name and password for each calendar. `engine/keep.codi` is a small program to try it.
+
 ### Free time of one calendar
 
 `Book.free_times` gives only the gaps, in UTC and without titles. Cancelled events, events that are marked as free, and events without a length keep nobody busy. If anything in the calendar can't be read, or the answer would be incomplete, it fails and says nothing else. The caller has to check who may ask.
@@ -105,7 +115,7 @@ The engine reads the value of an RRULE and lists the starts of an event in a win
 
 ## Not built
 
-Guests, RDATE with a period, a database, the connection to DAV, and reservations. A zone that is known only by its name can't be used yet: Codi has no time zone database ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)). A local time is never quietly treated as UTC.
+Guests, RDATE with a period, finding calendars on a server, and reservations. A zone that is known only by its name can't be used yet: Codi has no time zone database ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)). A local time is never quietly treated as UTC.
 
 [Testing](TESTING.md) says how all of this is checked.
 

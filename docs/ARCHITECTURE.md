@@ -1,10 +1,10 @@
 # Architecture
 
-Internal document revision: rev.4. External version: 0.1.0. Last edited: 2027-01-02T08:31:37+00:00.
+Internal document revision: rev.5. External version: 0.1.0. Last edited: 2027-01-02T14:00:34+00:00.
 
 ## What exists
 
-Six Codi modules in `engine/`: `calendar.codi` for dates and free time, `recurrence.codi` for repeating events, `ical.codi` for the outer form of iCalendar files, `zone.codi` for time zones, and `event.codi` for events, which uses the last three. `desk.codi` puts the calendars of several people together for a page. `expand.codi`, `zones.codi` and `events.codi` are programs for the tests. The modules keep no state, open no files and use no network. No fallback language was needed for them.
+These Codi modules are in `engine/`: `calendar.codi` for dates and free time, `recurrence.codi` for repeating events, `ical.codi` for the outer form of iCalendar files, `zone.codi` for time zones, and `event.codi` for events, which uses the last three. `desk.codi` puts the calendars of several people together for a page. `sync.codi` and `merge.codi` keep a device in step with a server, `store.codi` keeps that in SQLite, and `dav.codi` asks a CalDAV server, with `caldav.codi` and `xml.codi` for its language. Only `store.codi` and `dav.codi` touch files and the network. `expand.codi`, `zones.codi` and `events.codi` are programs for the tests. The modules keep no state, open no files and use no network. No fallback language was needed for them.
 
 **The web app** in `apps/web` is made with SvelteKit and TypeScript, and has no server. `desk.codi` is built as WebAssembly and decides what happens when, who is free, and what an event looks like in a calendar file. The TypeScript around it only draws, and works out which days a month or a week shows. Its household is made up in `src/lib/household.ts`. A fixed list of files with checksums lets it work without a connection. The page may load nothing from another address.
 

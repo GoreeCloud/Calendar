@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Keeps a calendar in the database in step with a CalDAV server, such as GoreeCloud DAV.
+//
+// This is the part that asks. What to ask, and what to make of the answers, is decided in sync.codi. Everything is saved
+// before something is sent, and after each answer, so the program may stop at any moment.
+use caldav
+use std.base64
+use std.http
+use std.sqlite
+use store
+use sync
+
+// Where a calendar is. `url` is its address and ends with `/`. `trust` is a certificate for a server at home, or empty.
+pub struct Place { pub url: Text, pub user: Text, pub password: Secret[Text], pub trust: Text }
+// What was done: files that came, changes that were sent, and how things stand now (see `Sync.state`).
+pub struct Report { pub came: Int, pub sent: Int, pub state: Text }
+
+const AT_ONCE = 50
+const MOST_TIMES = 8
+const MOST_ANSWER = 67108864
+
+// The address without its path, and the path. A password is only ever sent encrypted, or to this same computer.
+fn split(url: Text) -> List[Text]! {
+    let safe = url.starts_with("https://")
+    if not safe and not url.starts_with("http://") { fail "the address of a calendar starts with https://" }
+    let rest = url.slice(if safe { 8 } else { 7 }, url.len)
+    let slash = rest.find("/")
+    if slash < 1 or not url.ends_with("/") { fail "the address of a calendar ends with /" }
+    if rest.contains("?") or rest.contains("#") or rest.contains("@") or rest.contains(" ") { fail "the address of a calendar has only a server and a path" }
+    let host = rest.slice(0, slash)
+    if not safe and not ["localhost", "127.0.0.1", "[::1]"].any(fn(h) = host == h or host.starts_with(h + ":")) { fail "without https:// a calendar can only be on this computer" }
+    return [(if safe { "https://" } else { "http://" }) + host, rest.slice(slash, rest.len)]
+}
+fn ask(p: Place, method: Text, path: Text, kind: Text, body: Text, more: List[http.Header]) -> http.Response! uses net.connect, clock, secrets {
+    var q = http.ask(method, (try split(p.url))[0] + path)
+    if p.user != "" { q = q.with_header("Authorization", "Basic " + base64.encode(p.user + ":" + expose(p.password))) }
+    for h in more { q = q.with_header(h.name, h.value) }
+    if kind != "" { q = q.with_body(kind, body) }
+    if p.trust != "" { q = q.trusting(p.trust) }
+    q.most = MOST_ANSWER
+    let r = q.send() catch why { fail "the server can not be reached: {why}" }
+    if r.status == 401 { fail "the server does not accept this user name or password" }
+    if r.status == 429 or r.status >= 500 and r.status != 501 and r.status != 507 { fail "the server has a fault right now ({r.status})" }
+    return r
+}
+const XML = "application/xml; charset=utf-8"
+fn depth(n: Text) -> List[http.Header] = [http.Header { name: "Depth", value: n }]
+
+fn changes(p: Place, token: Text) -> caldav.Changes! uses net.connect, clock, secrets {
+    let path = (try split(p.url))[1]
+    var at = token
+    var whole = token == ""
+    var all: List[sync.Seen] = []
+    var gone: List[Text] = []
+    for _ in 0..1000 {
+        let r = try ask(p, "REPORT", path, XML, caldav.changes_since(at), depth("0"))
+        if r.status == 404 { fail "there is no calendar at this address" }
+        if r.status == 207 {
+            let c = try caldav.read_changes(r.body, path, whole)
+            if c.token == "" { fail "the server did not say how far its list goes" }
+            for s in c.seen { all.push(s) }
+            for g in c.gone { gone.push(g) }
+            if not c.more { return caldav.Changes { seen: all, gone: gone, token: c.token, whole: whole, more: false } }
+            if c.token == at { fail "the list of the server does not end" }
+            at = c.token
+        } else {
+            if at == "" {
+                // This server has no lists of changes. So it is asked for everything each time.
+                let e = try ask(p, "PROPFIND", path, XML, caldav.everything(), depth("1"))
+                if e.status != 207 { fail "the server does not give the list of this calendar ({e.status})" }
+                return try caldav.read_changes(e.body, path, true)
+            }
+            // It does not know the token any more.
+            at = ""
+            whole = true
+            all = []
+            gone = []
+        }
+    }
+    fail "the list of the server does not end"
+}
+fn fetch(p: Place, names: List[Text], var k: store.Kept) -> Int! uses net.connect, clock, secrets {
+    let path = (try split(p.url))[1]
+    var left = names
+    var came = 0
+    if names.len > 1 {
+        let r = try ask(p, "REPORT", path, XML, caldav.these(path, names), depth("0"))
+        if r.status == 207 {
+            for f in try caldav.read_files(r.body, path) {
+                if left.contains(f.name) {
+                    match f.text { Some(t) => try k.sync.found(f.name, f.etag, t), None => try k.sync.missing(f.name) }
+                    left = left.filter(fn(n) = n != f.name)
+                    came += 1
+                }
+            }
+        }
+    }
+    for n in left {
+        let r = try ask(p, "GET", path + http.encode(n), "", "", [])
+        match r.status {
+            200 => try k.sync.found(n, try r.header("etag").or_fail("the server did not say the version of {n}"), r.body),
+            404 => try k.sync.missing(n),
+            410 => try k.sync.missing(n),
+            _ => fail "the server does not give {n} ({r.status})"
+        }
+        came += 1
+    }
+    return came
+}
+fn send(db: sqlite.Database, id: Int, p: Place, a: sync.Ask, var k: store.Kept) -> ! uses net.connect, clock, secrets {
+    let path = (try split(p.url))[1] + http.encode(a.href)
+    try k.sync.going(a.href)
+    try store.save(db, id, var k)
+    let only = if a.etag == "" { http.Header { name: "If-None-Match", value: "*" } } else { http.Header { name: "If-Match", value: a.etag } }
+    let put = a.ask == "put"
+    let r = ask(p, if put { "PUT" } else { "DELETE" }, path, if put { "text/calendar; charset=utf-8" } else { "" }, a.body, [only]) catch why {
+        try k.sync.answered(a.href, "unsure", "", "")
+        try store.save(db, id, var k)
+        fail why
+    }
+    let said = if r.status >= 200 and r.status < 300 { "done" } else { if [404, 410, 412].contains(r.status) { "changed" } else { "refused" } }
+    try k.sync.answered(a.href, said, if put { r.header("etag").otherwise("") } else { "" }, "the server does not take it ({r.status})")
+    try store.save(db, id, var k)
+}
+// Brings both sides in step. `sure` says that a person has confirmed that nearly everything was deleted on the server. If it
+// fails, what was done until then is saved, and the next time goes on from there.
+pub fn keep_up(db: sqlite.Database, id: Int, p: Place, sure: Bool) -> Report! uses net.connect, clock, secrets {
+    var k = try store.load(db, id)
+    let c = try changes(p, k.token)
+    let asking = try k.sync.hear(c.seen, c.gone, c.whole, sure)
+    k.token = c.token
+    try store.save(db, id, var k)
+    var came = 0
+    var sent = 0
+    var times: Map[Text, Int] = Map.new()
+    while true {
+        let names = k.sync.gets(AT_ONCE)
+        if names.len > 0 {
+            came += try fetch(p, names, var k)
+            try store.save(db, id, var k)
+        } else {
+            match k.sync.want() {
+                Some(a) => {
+                    let n = times.get(a.href).otherwise(0) + 1
+                    if n > MOST_TIMES { fail "{a.href} does not come to rest" }
+                    times.set(a.href, n)
+                    try send(db, id, p, a, var k)
+                    sent += 1
+                },
+                None => return Report { came: came, sent: sent, state: k.sync.state() }
+            }
+        }
+    }
+}
+
+fn told(url: Text) -> Text {
+    return (split(url) catch why { [why] }).join(" ")
+}
+test "a password only goes where it is safe" {
+    expect told("https://dav.example/me/plans/") == "https://dav.example /me/plans/" and told("http://localhost:5232/me/") == "http://localhost:5232 /me/" and told("http://[::1]/a/") == "http://[::1] /a/"
+    for bad in ["http://dav.example/me/", "http://localhost.evil.example/", "http://127.0.0.1.evil.example/", "http://localhost@evil.example/", "https://user:pass@dav.example/me/", "ftp://dav.example/", "https://dav.example/me", "https:///me/", "https://dav.example/me/?a=/", "dav.example/me/"] { expect told(bad).starts_with("the address of") or told(bad).starts_with("without https:") }
+}
