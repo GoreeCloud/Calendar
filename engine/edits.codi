@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Changes events in calendar files, and prints the files. Used to compare the engine with another program.
+//
+// The input has one or more blocks: a calendar file, a line with `==== change OCCURRENCE REACH START END` or
+// `==== remove OCCURRENCE REACH`, and the next one. The event has the UID `s`, and the zone is in the first file.
+use desk
+
+const NOW = "20260101T000000Z"
+
+fn answer(zone: Text, file: Text, line: Text) -> Text! {
+    var d = try desk.Desk.new(zone)
+    try d.put("A", file)
+    let q = line.split(" ")
+    if q.len == 5 and q[0] == "change" { try d.change("A", "s", q[1], q[2], "fresh", "A", "New", "", "", q[3], q[4], NOW) } else {
+        if q.len == 3 and q[0] == "remove" { try d.remove("A", "s", q[1], q[2], NOW) } else { fail "expected change or remove" }
+    }
+    return try d.file("A")
+}
+fn main() -> ! uses io {
+    let blocks = (try read_input()).split("\n==== ")
+    for i in 0..(blocks.len - 1) {
+        // A block begins with the line of the one before it.
+        let file = if i == 0 { blocks[0] } else { blocks[i].slice(blocks[i].find("\n") + 1, blocks[i].len) }
+        let end = blocks[i + 1].find("\n")
+        let line = if end < 0 { blocks[i + 1] } else { blocks[i + 1].slice(0, end) }
+        print(answer(blocks[0], file, line.trim()) catch why { "error: {why}" })
+        print("====")
+    }
+}

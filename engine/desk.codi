@@ -47,36 +47,109 @@ export fn Desk.take(var d: Desk, owner: Text) {
 }
 
 // Adds an event, or takes it instead of the one with the same UID. `start` and `end` are both times of the wall clock, or
-// both days such as `20270116`; the end is the first day after it. `now` is a moment in UTC, such as `20270114T191800Z`.
-export fn Desk.add(var d: Desk, owner: Text, uid: Text, title: Text, place: Text, start: Text, end: Text, now: Text) -> ! {
+// both days such as `20270116`; the end is the first day after it. `rule` says how it repeats, such as `FREQ=WEEKLY`, and is
+// empty for once. `now` is a moment in UTC, such as `20270114T191800Z`.
+export fn Desk.add(var d: Desk, owner: Text, uid: Text, title: Text, place: Text, notes: Text, start: Text, end: Text, rule: Text, now: Text) -> ! {
+    let made = try moment_now(now)
+    let edit = try d.edit(title, place, notes, start, end)
+    var c = try event.new_event(uid, edit.title, edit.start, edit.finish, made)
+    event.set_text(var c, "LOCATION", edit.place)
+    event.set_text(var c, "DESCRIPTION", edit.notes)
+    event.set_rule(var c, rule)
+    let at = d.shelf(owner)
+    if at >= 0 {
+        d.shelves[at].book = try d.shelves[at].book.with(c)
+        return
+    }
+    var shelf = try d.empty(owner)
+    shelf.book = try shelf.book.with(c)
+    if d.shelves.len >= MOST_PEOPLE { fail "there are too many calendars" }
+    d.shelves.push(shelf)
+}
+// Changes an event. `occurrence` is what `look` said about the one that was changed in the form. `reach` is `one`, `later`
+// for this and all later ones, or `all`. `fresh` is a new UID, for when a series becomes two events. `to` is the person whose
+// event it is afterwards. If anything is refused, nothing has changed.
+export fn Desk.change(var d: Desk, owner: Text, uid: Text, occurrence: Text, reach: Text, fresh: Text, to: Text, title: Text, place: Text, notes: Text, start: Text, end: Text, now: Text) -> ! {
+    let made = try moment_now(now)
+    let edit = try d.edit(title, place, notes, start, end)
+    let key = (try recurrence.parse_moment(occurrence)).at
+    let from = try d.known(owner)
+    var book = d.shelves[from].book
+    var name = uid
+    if book.repeats(uid) {
+        match reach {
+            "all" => {},
+            "one" => {
+                if to != owner {
+                    book = try book.apart(uid, key, fresh, made)
+                    name = fresh
+                }
+            },
+            "later" => {
+                // From the first one on, it is the whole series.
+                if not book.is_first(uid, key) {
+                    book = try book.cut(uid, key, fresh, made)
+                    name = fresh
+                }
+            },
+            _ => fail "a change is for `one`, `later` or `all`"
+        }
+    }
+    book = try book.edited(name, key, reach != "one", edit, made)
+    if to == owner {
+        d.shelves[from].book = book
+        return
+    }
+    let other = d.shelf(to)
+    var shelf = if other >= 0 { d.shelves[other] } else { try d.empty(to) }
+    shelf.book = try shelf.book.receiving(book, name)
+    book = try book.without(name)
+    if other < 0 and d.shelves.len >= MOST_PEOPLE { fail "there are too many calendars" }
+    d.shelves[from].book = book
+    if other >= 0 { d.shelves[other] = shelf } else { d.shelves.push(shelf) }
+}
+// Takes away one occurrence, this and all later ones, or the whole event.
+export fn Desk.remove(var d: Desk, owner: Text, uid: Text, occurrence: Text, reach: Text, now: Text) -> ! {
+    let made = try moment_now(now)
+    let key = (try recurrence.parse_moment(occurrence)).at
+    let at = try d.known(owner)
+    let book = d.shelves[at].book
+    if not book.repeats(uid) or reach == "all" or (reach == "later" and book.is_first(uid, key)) {
+        d.shelves[at].book = try book.without(uid)
+        return
+    }
+    if reach == "later" {
+        d.shelves[at].book = try book.cut(uid, key, "", made)
+        return
+    }
+    if reach != "one" { fail "a change is for `one`, `later` or `all`" }
+    d.shelves[at].book = try book.skipping(uid, key, made)
+}
+fn Desk.shelf(d: Desk, owner: Text) -> Int {
+    for i in 0..d.shelves.len { if d.shelves[i].owner == owner { return i } }
+    return -1
+}
+fn Desk.known(d: Desk, owner: Text) -> Int! {
+    let at = d.shelf(owner)
+    if at < 0 { fail "there is no calendar of {owner}" }
+    return at
+}
+fn Desk.empty(d: Desk, owner: Text) -> Shelf! {
+    if owner == "" { fail "a calendar needs an owner" }
+    return Shelf { owner: owner, book: try event.read((try ical.parse(EMPTY))[0], [d.viewer]) }
+}
+fn moment_now(now: Text) -> Int! {
+    let m = try recurrence.parse_moment(now)
+    if m.clock != recurrence.Clock.Utc { fail "`now` is a moment in UTC, with a Z at the end" }
+    return m.at
+}
+fn Desk.edit(d: Desk, title: Text, place: Text, notes: Text, start: Text, end: Text) -> event.Edit! {
     if title.trim() == "" { fail "an event needs a title" }
-    let made = try recurrence.parse_moment(now)
-    if made.clock != recurrence.Clock.Utc { fail "`now` is a moment in UTC, with a Z at the end" }
     let from = try d.time(start)
     let to = try d.time(end)
     if from.clock != to.clock { fail "the start and the end are of different kinds" }
     if from.at >= to.at { fail "the end has to be after the start" }
-    var c = try event.new_event(uid, title.trim(), from, to, made.at)
-    event.set_text(var c, "LOCATION", place.trim())
-    for i in 0..d.shelves.len {
-        if d.shelves[i].owner == owner {
-            d.shelves[i].book = try d.shelves[i].book.with(c)
-            return
-        }
-    }
-    try d.put(owner, EMPTY)
-    let last = d.shelves.len - 1
-    d.shelves[last].book = try d.shelves[last].book.with(c)
-}
-// Takes an event away, with all of its occurrences.
-export fn Desk.remove(var d: Desk, owner: Text, uid: Text) -> ! {
-    for i in 0..d.shelves.len {
-        if d.shelves[i].owner == owner {
-            d.shelves[i].book = try d.shelves[i].book.without(uid)
-            return
-        }
-    }
-    fail "there is no calendar of {owner}"
+    return event.Edit { title: title.trim(), place: place.trim(), notes: notes.trim(), start: from, finish: to }
 }
 // What the clock on the wall shows at a moment in UTC.
 export fn Desk.clock(d: Desk, moment: Text) -> Text! {
@@ -125,11 +198,14 @@ export fn Desk.look(d: Desk, from: Text, to: Text) -> Text! {
             json.field("uid", json.Json.Text(e.uid)),
             json.field("title", json.Json.Text(e.title)),
             json.field("place", json.Json.Text(e.place)),
+            json.field("notes", json.Json.Text(e.notes)),
             json.field("start", json.Json.Text(try d.wall(h.seen.start))),
             json.field("end", json.Json.Text(try d.wall(h.seen.finish))),
             json.field("wholeDay", json.Json.Bool(h.seen.whole_day)),
             json.field("busy", json.Json.Bool(e.busy and not e.cancelled)),
-            json.field("repeats", json.Json.Bool(e.repeats)),
+            json.field("repeats", json.Json.Bool(s.book.repeats(e.uid))),
+            json.field("rule", json.Json.Text(s.book.rule_of(e.uid))),
+            json.field("occurrence", json.Json.Text(try (recurrence.Moment { at: h.seen.key, clock: recurrence.Clock.Utc }).text())),
             json.field("cancelled", json.Json.Bool(e.cancelled))
         ]))
     }
@@ -235,19 +311,19 @@ fn refused(var d: Desk, text: Text) -> Text {
 
 const NOW = "20270114T191800Z"
 fn adding(var d: Desk, owner: Text, title: Text, start: Text, end: Text) -> Text {
-    d.add(owner, "new", title, "At home", start, end, NOW) catch why { return why }
+    d.add(owner, "new", title, "At home", "", start, end, "", NOW) catch why { return why }
     return "added"
 }
 test "an event is added, and everyone is busy then" {
     var d = try desk()
     expect adding(var d, "Everyone", " Pizza, and a movie ", "20270114T163000", "20270114T181500") == "added"
     let text = try d.look("20270114T000000", "20270115T000000")
-    expect text.contains("\"title\": \"Pizza, and a movie\", \"place\": \"At home\", \"start\": \"20270114T163000\"")
+    expect text.contains("\"title\": \"Pizza, and a movie\", \"place\": \"At home\", \"notes\": \"\", \"start\": \"20270114T163000\"")
     expect said(d, "20270114T160000", "20270114T183000", 31) == "[]"
     // The same UID again is a change, not a second event.
     expect adding(var d, "Everyone", "Pizza", "20270114T160000", "20270114T163000") == "added"
     expect not (try d.look("20270114T000000", "20270115T000000")).contains("movie")
-    try d.remove("Everyone", "new")
+    try d.remove("Everyone", "new", NOW, "all", NOW)
     expect said(d, "20270114T160000", "20270114T183000", 150).starts_with("[\{")
 }
 test "the first event makes a calendar, and it can be saved and read again" {
@@ -275,6 +351,70 @@ test "an event that makes no sense is refused, and nothing changes" {
     expect gone != "" and (try d.file("Mia")) == before
 }
 fn taken(var d: Desk, owner: Text, uid: Text) -> Text {
-    d.remove(owner, uid) catch why { return why }
+    d.remove(owner, uid, NOW, "all", NOW) catch why { return why }
     return ""
+}
+
+fn series() -> Desk! {
+    var d = try desk()
+    try d.add("Mia", "swim", "Swim", "Pool", "Bring a towel", "20270111T160000", "20270111T170000", "FREQ=WEEKLY;COUNT=4", NOW)
+    return d
+}
+// Title, owner and start of all that Mia's swimming became.
+fn swims(d: Desk) -> Text! {
+    var out: List[Text] = []
+    for s in d.shelves {
+        for o in (try s.book.between(d.viewer, try d.moment("20270101T000000"), try d.moment("20270401T000000"), 100)).occurrences {
+            let e = s.book.events[o.event]
+            if e.notes == "Bring a towel" { out.push("{s.owner} {e.title} {try d.wall(o.start)}") }
+        }
+    }
+    return out.sorted().join(", ")
+}
+fn changing(var d: Desk, occurrence: Text, reach: Text, to: Text, title: Text, start: Text, end: Text) -> Text {
+    d.change("Mia", "swim", occurrence, reach, "fresh", to, title, "Pool", "Bring a towel", start, end, NOW) catch why { return why }
+    return swims(d) catch why { why }
+}
+fn removing(var d: Desk, occurrence: Text, reach: Text) -> Text {
+    d.remove("Mia", "swim", occurrence, reach, NOW) catch why { return why }
+    return swims(d) catch why { why }
+}
+test "one, this and later, or all of a series are changed" {
+    let text = try (try series()).look("20270118T000000", "20270119T000000")
+    expect text.contains("\"notes\": \"Bring a towel\"") and text.contains("\"repeats\": true, \"rule\": \"FREQ=WEEKLY;COUNT=4\", \"occurrence\": \"20270118T220000Z\"")
+    var d = try series()
+    expect changing(var d, "20270118T220000Z", "one", "Mia", "Dive", "20270119T090000", "20270119T100000") == "Mia Dive 20270119T090000, Mia Swim 20270111T160000, Mia Swim 20270125T160000, Mia Swim 20270201T160000"
+    d = try series()
+    expect changing(var d, "20270118T220000Z", "later", "Mia", "Dive", "20270119T090000", "20270119T100000") == "Mia Dive 20270119T090000, Mia Dive 20270126T090000, Mia Dive 20270202T090000, Mia Swim 20270111T160000"
+    d = try series()
+    expect changing(var d, "20270118T220000Z", "all", "Mia", "Dive", "20270119T090000", "20270119T100000") == "Mia Dive 20270112T090000, Mia Dive 20270119T090000, Mia Dive 20270126T090000, Mia Dive 20270202T090000"
+    d = try series()
+    expect changing(var d, "20270111T220000Z", "later", "Mia", "Dive", "20270111T160000", "20270111T170000").starts_with("Mia Dive 20270111T160000, Mia Dive 20270118T160000") and not (try d.file("Mia")).contains("fresh")
+}
+test "an event goes to another person" {
+    var d = try series()
+    expect changing(var d, "20270118T220000Z", "one", "Sam", "Swim", "20270118T160000", "20270118T170000") == "Mia Swim 20270111T160000, Mia Swim 20270125T160000, Mia Swim 20270201T160000, Sam Swim 20270118T160000"
+    d = try series()
+    expect changing(var d, "20270125T220000Z", "later", "Everyone", "Swim", "20270125T160000", "20270125T170000") == "Everyone Swim 20270125T160000, Everyone Swim 20270201T160000, Mia Swim 20270111T160000, Mia Swim 20270118T160000"
+    d = try series()
+    expect changing(var d, "20270118T220000Z", "all", "Sam", "Swim", "20270118T160000", "20270118T170000") == "Sam Swim 20270111T160000, Sam Swim 20270118T160000, Sam Swim 20270125T160000, Sam Swim 20270201T160000"
+    expect (try d.file("Mia")).contains("Art show") and not (try d.file("Mia")).contains("swim")
+}
+test "one, this and later, or all of a series are taken away" {
+    var d = try series()
+    expect removing(var d, "20270118T220000Z", "one") == "Mia Swim 20270111T160000, Mia Swim 20270125T160000, Mia Swim 20270201T160000"
+    expect removing(var d, "20270125T220000Z", "later") == "Mia Swim 20270111T160000"
+    expect removing(var d, "20270111T220000Z", "later") == ""
+    expect removing(var d, "20270111T220000Z", "all") == "there is no event swim"
+}
+test "a change that makes no sense is refused, and nothing changes" {
+    var d = try series()
+    let before = (try d.file("Mia")) + (try d.file("Everyone"))
+    expect changing(var d, "20270118T220000Z", "some", "Mia", "Dive", "20270119T090000", "20270119T100000") == "a change is for `one`, `later` or `all`"
+    expect changing(var d, "20270118T230000Z", "one", "Mia", "Dive", "20270119T090000", "20270119T100000") == "the event does not happen then"
+    expect changing(var d, "20270118T220000Z", "all", "Mia", "", "20270119T090000", "20270119T100000") == "an event needs a title"
+    expect changing(var d, "20270118T220000Z", "all", "", "Dive", "20270119T090000", "20270119T100000") == "a calendar needs an owner"
+    expect changing(var d, "20270118T220000Z", "all", "Mia", "Dive", "20270119T090000", "20270119T080000") == "the end has to be after the start"
+    expect removing(var d, "20270118T220000Z", "some") == "a change is for `one`, `later` or `all`"
+    expect (try d.file("Mia")) + (try d.file("Everyone")) == before
 }

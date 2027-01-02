@@ -439,6 +439,10 @@ pub fn new_event(uid: Text, title: Text, start: Time, finish: Time, now: Int) ->
 pub fn set_text(var c: ical.Component, name: Text, value: Text) {
     if value == "" { drop(var c, [name]) } else { put(var c, simple(name, escaped(value))) }
 }
+// How an event repeats, such as `FREQ=WEEKLY`. Empty text means once. `with` refuses a rule that makes no sense.
+pub fn set_rule(var c: ical.Component, rule: Text) {
+    if rule == "" { drop(var c, ["RRULE"]) } else { put(var c, simple("RRULE", rule)) }
+}
 pub fn set_times(var c: ical.Component, start: Time, finish: Time) -> ! {
     put(var c, try written("DTSTART", start))
     put(var c, try written("DTEND", finish))
@@ -541,6 +545,344 @@ pub fn Book.skipping(b: Book, uid: Text, key: Int, now: Int) -> Book! {
         file.components = kept
     }
     return try read(file, b.known)
+}
+
+// What a person wrote in the form of an event, for the occurrence that they looked at.
+pub struct Edit { pub title: Text, pub place: Text, pub notes: Text, pub start: Time, pub finish: Time }
+// A time on the clock of one event, so that two can be compared and moved: in its zone, in UTC, or on the wall.
+fn on_clock(b: Book, home: Time, t: Time) -> Time! {
+    if family(home) != family(t) {
+        // A time without a zone is meant wherever one is, so it takes what the wall shows.
+        if home.clock == recurrence.Clock.Floating and home.zone == "" and t.clock == recurrence.Clock.Floating { return Time { at: t.at, clock: t.clock, zone: "" } }
+        fail "a whole day and a time of the day can not take each other's place here"
+    }
+    if t.zone == home.zone { return Time { at: t.at, clock: home.clock, zone: home.zone } }
+    var budget = MOST_COST
+    return try to_clock(b, home, try moment_of(t, b.tables, var budget))
+}
+fn to_clock(b: Book, home: Time, at: Int) -> Time! {
+    if home.zone == "" { return Time { at: at, clock: home.clock, zone: "" } }
+    let table = try b.tables.get(home.zone).or_fail("the time zone {home.zone} is not in the file")
+    return Time { at: at + (try table.zone.ahead(at)), clock: recurrence.Clock.Floating, zone: home.zone }
+}
+// When an event starts and ends, on its own clock. `key` counts for the event of a series.
+fn stretch(b: Book, e: Event, key: Int) -> List[Time]! {
+    let start = if e.repeats { try on_clock(b, e.start, try time_at(b, e, key)) } else { e.start }
+    if e.start.zone == "" { return [start, Time { at: start.at + e.days * DAY + e.seconds, clock: start.clock, zone: "" }] }
+    var budget = MOST_COST
+    let table = try b.tables.get(e.start.zone).or_fail("the time zone {e.start.zone} is not in the file")
+    return [start, try to_clock(b, e.start, (try table.answer(start.at + e.days * DAY, var budget)).at + e.seconds)]
+}
+// Changes an event that happens once, one occurrence of a series, or a whole series. Only what is different from what the
+// person saw is changed, so an occurrence that was changed before keeps what is its own.
+pub fn Book.edited(b: Book, uid: Text, key: Int, whole: Bool, edit: Edit, now: Int) -> Book! {
+    let s = b.find(uid)
+    if s < 0 { fail "there is no event {uid}" }
+    let changed = b.series[s].keys.get(key).otherwise(-1)
+    let main = b.series[s].main
+    if main < 0 and changed < 0 { fail "the event does not happen then" }
+    let looked = b.events[if changed >= 0 { changed } else { main }]
+    let single = changed >= 0 or not looked.repeats
+    if single and (not whole or main < 0 or main == changed or not b.events[main].repeats) {
+        var c = looked.source
+        set_edited(var c, looked, edit)
+        let old = try stretch(b, looked, key)
+        try move_to(b, var c, looked, old, edit)
+        try touch(var c, now)
+        return try b.with(c)
+    }
+    if not whole {
+        var c = try b.single(uid, key)
+        set_edited(var c, looked, edit)
+        try move_to(b, var c, looked, try stretch(b, looked, key), edit)
+        try touch(var c, now)
+        return try b.with(c)
+    }
+    return try b.all_edited(s, key, looked, edit, now)
+}
+fn set_edited(var c: ical.Component, seen: Event, edit: Edit) {
+    if edit.title != seen.title { set_text(var c, "SUMMARY", edit.title) }
+    if edit.place != seen.place { set_text(var c, "LOCATION", edit.place) }
+    if edit.notes != seen.notes { set_text(var c, "DESCRIPTION", edit.notes) }
+}
+fn move_to(b: Book, var c: ical.Component, seen: Event, old: List[Time], edit: Edit) -> ! {
+    if family(seen.start) != family(edit.start) and not (seen.start.clock == recurrence.Clock.Floating and edit.start.clock == recurrence.Clock.Floating) {
+        // From a whole day to a time, or back. One event alone may do that.
+        try set_times(var c, edit.start, edit.finish)
+        return
+    }
+    let start = try on_clock(b, seen.start, edit.start)
+    let finish = try on_clock(b, seen.start, edit.finish)
+    if start != old[0] or finish != old[1] { try set_times(var c, start, finish) }
+}
+
+// A rule as it stands in the file, in parts.
+fn part(rule: Text, name: Text) -> Text {
+    for p in rule.split(";") { if ical.capitals(p).starts_with("{name}=") { return p.slice(name.len + 1, p.len) } }
+    return ""
+}
+fn with_part(rule: Text, name: Text, value: Text) -> Text {
+    var out: List[Text] = []
+    for p in rule.split(";") { if not ical.capitals(p).starts_with("{name}=") { out.push(p) } }
+    if value != "" { out.push("{name}={value}") }
+    return out.join(";")
+}
+fn rule_text(c: ical.Component) -> Text = (c.all("RRULE").first()).otherwise(simple("RRULE", "")).value
+fn by_parts(rule: Text) -> List[Text] = rule.split(";").filter(fn(p) = ical.capitals(p).starts_with("BY"))
+fn turned(day: Text, by: Int) -> Text! {
+    let week = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+    for i in 0..7 { if week[i] == ical.capitals(day) { return week[((i + by) % 7 + 7) % 7] } }
+    fail "only this one can be moved to another day"
+}
+fn day_of(at: Int) -> Int = if at % DAY < 0 { at / DAY - 1 } else { at / DAY }
+
+// Gives a rule another start, `by` seconds later on the wall clock. What can not be said in the same rule is refused.
+fn moved_rule(b: Book, e: Event, rule: Text, start: Int, by: Int, alone: Bool) -> Text! {
+    let every = ical.capitals(part(rule, "FREQ"))
+    let days = day_of(start + by) - day_of(start)
+    let parts = by_parts(rule)
+    let only = "only this one can be moved like that"
+    if ["HOURLY", "MINUTELY", "SECONDLY"].contains(every) { fail only }
+    for p in parts { if ["BYHOUR", "BYMINUTE", "BYSECOND"].any(fn(n) = ical.capitals(p).starts_with("{n}=")) { fail only } }
+    var out = rule
+    if days != 0 {
+        if every == "WEEKLY" {
+            if parts.any(fn(p) = not ical.capitals(p).starts_with("BYDAY=")) { fail only }
+            let list = part(rule, "BYDAY")
+            if list != "" {
+                var turn: List[Text] = []
+                for d in list.split(",") { turn.push(try turned(d, days)) }
+                out = with_part(out, "BYDAY", turn.join(","))
+                // The week begins later too, so days that were in one week still are.
+                out = with_part(out, "WKST", try turned(if part(rule, "WKST") == "" { "MO" } else { part(rule, "WKST") }, days))
+            }
+        } else {
+            if parts.len > 0 { fail only }
+            if every != "DAILY" {
+                let was = try calendar.of_day_number(day_of(start))
+                let is = try calendar.of_day_number(day_of(start + by))
+                let steady = calendar.date_key(was) / 100 == calendar.date_key(is) / 100 and calendar.date_key(was) % 100 <= 28 and calendar.date_key(is) % 100 <= 28
+                if not steady and not alone { fail only }
+            }
+        }
+    }
+    let until = part(out, "UNTIL")
+    if until != "" {
+        let m = try recurrence.parse_moment(until)
+        let home = e.start
+        if home.zone == "" { out = with_part(out, "UNTIL", try (recurrence.Moment { at: m.at + by, clock: m.clock }).text()) } else {
+            var budget = MOST_COST
+            let wall = (try to_clock(b, home, m.at)).at + by
+            out = with_part(out, "UNTIL", try utc(try moment_of(Time { at: wall, clock: home.clock, zone: home.zone }, b.tables, var budget)))
+        }
+    }
+    return out
+}
+// Moves every date in RDATE, EXDATE or RECURRENCE-ID by the same time on the wall clock.
+fn moved_dates(b: Book, var c: ical.Component, home: Time, by: Int) -> ! {
+    for i in 0..c.properties.len {
+        let p = c.properties[i]
+        if p.name == "RDATE" or p.name == "EXDATE" or p.name == "RECURRENCE-ID" {
+            var out: List[Text] = []
+            for t in try times_of(p) {
+                let there = try on_clock(b, home, t)
+                out.push(try (recurrence.Moment { at: there.at + by, clock: there.clock }).text())
+            }
+            c.properties[i] = ical.Property { name: p.name, params: (try written(p.name, home)).params, value: out.join(",") }
+        }
+    }
+}
+fn Book.all_edited(b: Book, s: Int, key: Int, looked: Event, edit: Edit, now: Int) -> Book! {
+    let main = b.events[b.series[s].main]
+    let old = try stretch(b, looked, key)
+    let from = try on_clock(b, main.start, old[0])
+    let to = try on_clock(b, main.start, old[1])
+    let start = try on_clock(b, main.start, edit.start)
+    let finish = try on_clock(b, main.start, edit.finish)
+    let by = start.at - from.at
+    let length = finish.at - start.at
+    let longer = length != to.at - from.at
+    var file = b.source
+    var c = main.source
+    set_edited(var c, looked, edit)
+    if by != 0 {
+        let rule = rule_text(c)
+        let alone = main.extra.len == 0 and main.except.len == 0 and b.series[s].changes.len == 0
+        if rule != "" { put(var c, simple("RRULE", try moved_rule(b, main, rule, main.start.at, by, alone))) }
+        try moved_dates(b, var c, main.start, by)
+    }
+    if by != 0 or longer {
+        let begin = Time { at: main.start.at + by, clock: main.start.clock, zone: main.start.zone }
+        let told = c.all("DURATION").len > 0
+        if longer { try set_times(var c, begin, Time { at: begin.at + length, clock: begin.clock, zone: begin.zone }) } else {
+            put(var c, try written("DTSTART", begin))
+            if not told and c.all("DTEND").len > 0 {
+                let end = try on_clock(b, main.start, try time_of(c.all("DTEND")[0]))
+                put(var c, try written("DTEND", Time { at: end.at + by, clock: end.clock, zone: end.zone }))
+            }
+        }
+    }
+    try touch(var c, now)
+    file.components[main.index] = c
+    for i in b.series[s].changes {
+        let e = b.events[i]
+        var o = e.source
+        // What was the same as in the series follows it. What was changed stays.
+        let mine = e == looked
+        if edit.title != looked.title and (mine or e.title == main.title) { set_text(var o, "SUMMARY", edit.title) }
+        if edit.place != looked.place and (mine or e.place == main.place) { set_text(var o, "LOCATION", edit.place) }
+        if edit.notes != looked.notes and (mine or e.notes == main.notes) { set_text(var o, "DESCRIPTION", edit.notes) }
+        if by != 0 or longer {
+            let was = try stretch(b, e, e.key)
+            let original = try on_clock(b, main.start, e.original.otherwise(e.start))
+            let same = family(e.start) == family(main.start) and (try on_clock(b, main.start, was[0])).at == original.at and was[1].at - was[0].at == to.at - from.at
+            if by != 0 { try moved_dates(b, var o, main.start, by) }
+            if mine or same {
+                let begin = if mine { start } else { Time { at: original.at + by, clock: main.start.clock, zone: main.start.zone } }
+                try set_times(var o, begin, Time { at: begin.at + length, clock: begin.clock, zone: begin.zone })
+            }
+        }
+        if o != e.source {
+            try touch(var o, now)
+            file.components[e.index] = o
+        }
+    }
+    let out = try read(file, b.known)
+    if out.problems.len > b.problems.len { fail "this change can not be saved" }
+    return out
+}
+
+// Cuts a series in two before one occurrence: the earlier ones keep the UID, and this and all later ones get `fresh`. With an
+// empty `fresh` the later ones are gone. Nothing that a person sees changes by the cut itself.
+pub fn Book.cut(b: Book, uid: Text, key: Int, fresh: Text, now: Int) -> Book! {
+    let s = b.find(uid)
+    if s < 0 or b.series[s].main < 0 { fail "there is no event {uid}" }
+    if fresh != "" and b.find(fresh) >= 0 { fail "there is an event {fresh} already" }
+    let e = b.events[b.series[s].main]
+    if not e.repeats { fail "the event does not repeat" }
+    let at = try time_at(b, e, key)
+    if at.zone != e.start.zone { fail "only this one can be changed, because its hour is there twice" }
+    let before = try earlier(b, e, key, true)
+    if (try earlier(b, e, key, false)) == 0 { fail "this is the first one" }
+    let rule = rule_text(e.source)
+    var file = b.source
+    var old = e.source
+    if rule != "" {
+        let last = if e.start.clock == recurrence.Clock.Day { key - DAY } else { key - 1 }
+        let clock = if e.start.zone != "" { recurrence.Clock.Utc } else { e.start.clock }
+        put(var old, simple("RRULE", with_part(with_part(rule, "COUNT", ""), "UNTIL", try (recurrence.Moment { at: last, clock: clock }).text())))
+    }
+    try keep_dates(b, var old, fn(t) = t < key)
+    try touch(var old, now)
+    file.components[e.index] = old
+    if fresh != "" {
+        if rule != "" {
+            var budget = MOST_COST
+            let share = rule_only(b, e, key, key + 1, var budget) catch _ { 0 }
+            if share == 0 { fail "only this one can be changed, because it was added on its own" }
+        }
+        var rest = e.source
+        put(var rest, simple("UID", fresh))
+        put(var rest, simple("CREATED", try utc(now)))
+        put(var rest, simple("DTSTAMP", try utc(now)))
+        drop(var rest, ["SEQUENCE", "LAST-MODIFIED"])
+        let ends = try stretch(b, e, key)
+        put(var rest, try written("DTSTART", at))
+        // The length is told like before: as an end, or as a length.
+        if rest.all("DTEND").len > 0 { put(var rest, try written("DTEND", ends[1])) }
+        let count = part(rule, "COUNT")
+        if count != "" { put(var rest, simple("RRULE", with_part(rule, "COUNT", "{(try count.parse_int()) - before}"))) }
+        // In a series of single dates, the first one is DTSTART and is not named again.
+        try keep_dates(b, var rest, fn(t) = t > key or (t == key and rule != ""))
+        file.components.push(rest)
+    }
+    var gone: List[Int] = []
+    for i in b.series[s].changes {
+        let o = b.events[i]
+        if o.key >= key {
+            if fresh == "" { gone.push(o.index) } else { put(var file.components[o.index], simple("UID", fresh)) }
+        }
+    }
+    if gone.len > 0 {
+        var kept: List[ical.Component] = []
+        for i in 0..file.components.len { if not gone.contains(i) { kept.push(file.components[i]) } }
+        file.components = kept
+    }
+    let out = try read(file, b.known)
+    if out.problems.len > b.problems.len { fail "this series can not be cut there" }
+    return out
+}
+// How many occurrences lie before one: of the rule alone, as COUNT counts them, or of all that can be seen.
+fn earlier(b: Book, e: Event, key: Int, rule: Bool) -> Int! {
+    var budget = MOST_COST
+    if rule { return if e.rule.is_some() { try rule_only(b, e, e.start.at - 400 * DAY, key, var budget) } else { 0 } }
+    return try counted(b, e, e.extra, e.except, e.start.at - MOST_DAYS * DAY, key, var budget)
+}
+fn rule_only(b: Book, e: Event, from: Int, to: Int, var budget: Int) -> Int! = try counted(b, e, [], [], from, to, var budget)
+fn counted(b: Book, e: Event, extra: List[recurrence.Moment], except: List[recurrence.Moment], from: Int, to: Int, var budget: Int) -> Int! {
+    if e.start.zone != "" {
+        let table = try b.tables.get(e.start.zone).or_fail("the time zone {e.start.zone} is not in the file")
+        let clock = try table.span(from - zone.MARGIN, to + zone.MARGIN, var budget)
+        return (try clock.starts(e.rule, recurrence.Moment { at: e.start.at, clock: recurrence.Clock.Floating }, extra, except, from, to, MOST_OF_ONE, var budget)).len
+    }
+    return (try recurrence.occurrences_within(e.rule, recurrence.Moment { at: e.start.at, clock: e.start.clock }, extra, except, from, to, MOST_OF_ONE, var budget)).len
+}
+// Keeps the dates of RDATE and EXDATE that `wanted` says yes to. They are asked as moments.
+fn keep_dates(b: Book, var c: ical.Component, wanted: fn(Int) -> Bool) -> ! {
+    var budget = MOST_COST
+    var out: List[ical.Property] = []
+    for p in c.properties {
+        if p.name == "RDATE" or p.name == "EXDATE" {
+            let words = p.value.split(",")
+            let times = try times_of(p)
+            var left: List[Text] = []
+            for i in 0..words.len { if wanted(try moment_of(times[i], b.tables, var budget)) { left.push(words[i]) } }
+            if left.len > 0 { out.push(ical.Property { name: p.name, params: p.params, value: left.join(",") }) }
+        } else { out.push(p) }
+    }
+    c.properties = out
+}
+// The rule as the file has it, or nothing.
+pub fn Book.rule_of(b: Book, uid: Text) -> Text {
+    let s = b.find(uid)
+    return if s < 0 or b.series[s].main < 0 { "" } else { rule_text(b.events[b.series[s].main].source) }
+}
+// Nothing of the series comes before this one.
+pub fn Book.is_first(b: Book, uid: Text, key: Int) -> Bool {
+    let s = b.find(uid)
+    if s < 0 or b.series[s].main < 0 { return false }
+    return (earlier(b, b.events[b.series[s].main], key, false) catch _ { 1 }) == 0
+}
+pub fn Book.repeats(b: Book, uid: Text) -> Bool {
+    let s = b.find(uid)
+    return s >= 0 and b.series[s].main >= 0 and b.events[b.series[s].main].repeats
+}
+
+// Takes an event out of another calendar, with all that belongs to it, and the time zones that it needs.
+pub fn Book.receiving(b: Book, from: Book, uid: Text) -> Book! {
+    if from.find(uid) < 0 { fail "there is no event {uid}" }
+    if b.find(uid) >= 0 { fail "there is an event {uid} already" }
+    var file = b.source
+    for c in from.source.components {
+        if c.name == "VTIMEZONE" and not file.components.any(fn(x) = x.name == "VTIMEZONE" and zone_name(x) == zone_name(c)) and from.source.components.any(fn(x) = x.name == "VEVENT" and name_of(x) == uid and names_zone(x, zone_name(c))) {
+            var all = [c]
+            for x in file.components { all.push(x) }
+            file.components = all
+        }
+    }
+    for c in from.source.components { if c.name == "VEVENT" and name_of(c) == uid { file.components.push(c) } }
+    let out = try read(file, b.known)
+    if out.problems.len > b.problems.len { fail "this event can not be put into the other calendar" }
+    return out
+}
+fn zone_name(c: ical.Component) -> Text = (c.all("TZID").first()).otherwise(simple("", "")).value
+// Makes one occurrence an event of its own, and takes it out of the series.
+pub fn Book.apart(b: Book, uid: Text, key: Int, fresh: Text, now: Int) -> Book! {
+    if fresh == "" or b.find(fresh) >= 0 { fail "an event needs a UID of its own" }
+    var c = try b.single(uid, key)
+    drop(var c, ["RECURRENCE-ID", "SEQUENCE"])
+    put(var c, simple("UID", fresh))
+    return try (try b.skipping(uid, key, now)).with(c)
 }
 
 // For the tests: a calendar with the zone of Chicago since 2007.
@@ -735,4 +1077,130 @@ test "free time contains only intervals and refuses partial expansion" {
         [calendar.Interval { start: -1, end: 0 }]
     }
     expect rejected.len == 1 and rejected[0].start == -1
+}
+
+fn many() -> List[Text] = [
+    "RRULE:FREQ=WEEKLY;BYDAY=MO,TH;COUNT=20",
+    "RRULE:FREQ=WEEKLY;BYDAY=SU,MO;INTERVAL=2;COUNT=12\nEXDATE;TZID=America/Chicago:20260315T170000",
+    "RRULE:FREQ=WEEKLY;WKST=SU;BYDAY=SU,SA;INTERVAL=3;UNTIL=20260901T040000Z",
+    "RRULE:FREQ=DAILY;INTERVAL=3;UNTIL=20260430T220000Z\nRDATE;TZID=America/Chicago:20260303T080000,20260404T210000",
+    "RRULE:FREQ=MONTHLY;COUNT=9\nEXDATE:20260402T220000Z",
+    "RRULE:FREQ=WEEKLY\nEXDATE;TZID=America/Chicago:20260309T170000,20260316T170000",
+    "RRULE:FREQ=YEARLY;COUNT=3",
+    "RDATE;TZID=America/Chicago:20260303T080000,20260404T210000\nRDATE:20260505T130000Z"
+]
+// The wall clocks of everything that happens, as numbers.
+fn walls(b: Book) -> List[Int]! {
+    let home = Time { at: 0, clock: recurrence.Clock.Floating, zone: "America/Chicago" }
+    var out: List[Int] = []
+    for o in (try b.between(try chicago(), try at("20260101T000000Z"), try at("20290101T000000Z"), 2000)).occurrences {
+        out.push((try to_clock(b, home, o.start)).at)
+        out.push(o.finish - o.start)
+    }
+    return out
+}
+fn keys(b: Book) -> List[Int]! {
+    var out: List[Int] = []
+    for o in (try b.between(try chicago(), try at("20260101T000000Z"), try at("20290101T000000Z"), 2000)).occurrences { out.push(o.key) }
+    return out
+}
+const PLAIN = "UID:s\nSUMMARY:Same\nDTSTART;TZID=America/Chicago:20260302T170000\nDTEND;TZID=America/Chicago:20260302T180000\n"
+fn local(t: Text) -> Time! = Time { at: try at(t), clock: recurrence.Clock.Floating, zone: "America/Chicago" }
+
+test "a cut series still happens as before" {
+    var cuts = 0
+    for lines in many() {
+        let b = try book_of(vevent(PLAIN + lines))
+        expect b.problems.len == 0
+        let before = try walls(b)
+        let all = try keys(b)
+        for i in 1..(if all.len < 30 { all.len } else { 30 }) {
+            let c = b.cut("s", all[i], "new", 0) catch why {
+                expect why == "only this one can be changed, because it was added on its own"
+                continue
+            }
+            expect (try walls(c)) == before and c.problems.len == 0
+            let first = try b.cut("s", all[i], "", 0)
+            let left = try keys(first)
+            expect left.len == i and left[i - 1] == all[i - 1] and first.events.len == 1
+            cuts += 1
+        }
+        let start = b.cut("s", all[0], "new", 0) catch why { simple_book(why) }
+        expect start.problems.len == 1 and start.problems[0].why == "this is the first one"
+    }
+    expect cuts == 107
+}
+fn simple_book(why: Text) -> Book = Book { source: simple_part("x"), events: [], problems: [Problem { uid: "", why: why }], tables: Map.new(), known: [], series: [], names: Map.new() }
+test "a whole series is moved on the wall clock" {
+    for lines in many() {
+        let b = try book_of(vevent(PLAIN + lines))
+        let before = try walls(b)
+        let all = try keys(b)
+        let at2 = (try to_clock(b, try local("20260302T170000"), all[1])).at
+        // An hour and a half later, a day later, three days and two hours earlier, and longer.
+        for by in [5400, DAY, 0 - 3 * DAY - 7200, 0] {
+            let edit = Edit { title: "Moved", place: "", notes: "", start: Time { at: at2 + by, clock: recurrence.Clock.Floating, zone: "America/Chicago" }, finish: Time { at: at2 + by + (if by == 0 { 7200 } else { 3600 }), clock: recurrence.Clock.Floating, zone: "America/Chicago" } }
+            let c = b.edited("s", all[1], true, edit, 0) catch why {
+                expect why == "only this one can be moved like that" and lines.contains("MONTHLY") or lines.contains("YEARLY")
+                continue
+            }
+            let after = try walls(c)
+            // An endless series reaches over the end of what is looked at.
+            expect after.len >= before.len - 4 and after.len <= before.len + 4
+            let same = if after.len < before.len { after.len } else { before.len }
+            for i in 0..(same / 2) {
+                // March 2nd to February 27th is not as far in every year, and it stays February 27th.
+                let leap = lines.contains("YEARLY") and by < 0 - DAY and i == 2
+                expect after[2 * i] == before[2 * i] + by - (if leap { DAY } else { 0 })
+                expect after[2 * i + 1] == (if by == 0 { 7200 } else { before[2 * i + 1] })
+            }
+            if lines != many()[5] { expect after.len == before.len }
+            expect c.events[0].title == "Moved" and c.events[0].sequence == 1
+        }
+    }
+}
+test "what was changed on its own stays when the series changes" {
+    let own = "UID:s\nSUMMARY:Own name\nRECURRENCE-ID;TZID=America/Chicago:20260309T170000\nDTSTART;TZID=America/Chicago:20260310T100000\nDTEND;TZID=America/Chicago:20260310T103000"
+    let note = "UID:s\nSUMMARY:Same\nDESCRIPTION:Bring a cake\nRECURRENCE-ID;TZID=America/Chicago:20260316T170000\nDTSTART;TZID=America/Chicago:20260316T170000\nDTEND;TZID=America/Chicago:20260316T180000"
+    let b = try book_of(vevent(PLAIN + "RRULE:FREQ=WEEKLY;COUNT=5") + vevent(own) + vevent(note))
+    let edit = Edit { title: "New", place: "Hall", notes: "", start: try local("20260302T180000"), finish: try local("20260302T190000") }
+    let c = try b.edited("s", try at("20260302T230000Z"), true, edit, 0)
+    expect (try shown(c, "20260301T000000Z", "20260401T000000Z")) == "New 20260303T000000Z 60, Own name 20260310T150000Z 30, New 20260316T230000Z 60, New 20260323T230000Z 60, New 20260330T230000Z 60"
+    expect c.events.any(fn(e) = e.notes == "Bring a cake" and e.place == "Hall") and c.problems.len == 0
+    // From the changed one: only what is different from what was seen goes to the others.
+    let from = Edit { title: "Own name", place: "", notes: "For all", start: try local("20260310T100000"), finish: try local("20260310T103000") }
+    let d = try b.edited("s", try at("20260309T220000Z"), true, from, 0)
+    expect (try shown(d, "20260301T000000Z", "20260312T000000Z")) == "Same 20260302T230000Z 60, Own name 20260310T150000Z 30" and d.events[0].notes == "For all" and d.events.any(fn(e) = e.notes == "Bring a cake")
+    // The cut takes the changed ones along.
+    let f = try b.cut("s", try at("20260316T220000Z"), "new", 0)
+    expect (try walls(f)) == (try walls(b)) and f.events.filter(fn(e) = e.uid == "new").len == 2
+    expect (try b.cut("s", try at("20260309T220000Z"), "", 0)).events.len == 1
+}
+test "one occurrence or a single event is edited" {
+    let b = try book_of(vevent(PLAIN + "RRULE:FREQ=WEEKLY;COUNT=5") + vevent("UID:once\nSUMMARY:Once\nX-MINE:kept\nDTSTART;VALUE=DATE:20260303") + vevent("UID:utc\nSUMMARY:Far\nDTSTART:20260304T150000Z\nDURATION:PT1H"))
+    let key = try at("20260309T220000Z")
+    let later = Edit { title: "Same", place: "Park", notes: "", start: try local("20260310T080000"), finish: try local("20260310T083000") }
+    let c = try b.edited("s", key, false, later, 0)
+    expect (try shown(c, "20260308T000000Z", "20260317T000000Z")) == "Same 20260310T130000Z 30, Same 20260316T220000Z 60"
+    expect (try c.edited("s", key, false, Edit { title: "Same", place: "Park", notes: "", start: try local("20260309T170000"), finish: try local("20260309T180000") }, 0)).events.len == c.events.len
+    // A whole day becomes two hours, and the line that is not known stays.
+    let d = try b.edited("once", 0, false, later, 0)
+    expect (try shown(d, "20260310T000000Z", "20260311T000000Z")) == "Same 20260310T130000Z 30" and (try d.source.text()).contains("X-MINE:kept")
+    // In UTC it stays in UTC, and its length stays a length when nothing about time is changed.
+    let e = try b.edited("utc", 0, true, Edit { title: "Near", place: "", notes: "", start: try local("20260304T090000"), finish: try local("20260304T100000") }, 0)
+    expect (try e.source.text()).contains("SUMMARY:Near\r\nDTSTART:20260304T150000Z\r\nDURATION:PT1H")
+    let g = try b.edited("utc", 0, true, later, 0)
+    expect (try g.source.text()).contains("DTSTART:20260310T130000Z\r\n") and (try g.source.text()).contains("DTEND:20260310T133000Z\r\n") and not (try g.source.text()).contains("DURATION")
+    let day = b.edited("s", key, true, Edit { title: "Same", place: "", notes: "", start: Time { at: try at("20260309"), clock: recurrence.Clock.Day, zone: "" }, finish: Time { at: try at("20260310"), clock: recurrence.Clock.Day, zone: "" } }, 0) catch why { simple_book(why) }
+    expect day.problems[0].why == "a whole day and a time of the day can not take each other's place here"
+}
+test "an event goes to another calendar" {
+    let b = try book_of(vevent("{LESSON}") + vevent("UID:lesson\nSUMMARY:Off\nRECURRENCE-ID:20260316T220000Z\nDTSTART;TZID=America/Chicago:20260316T190000"))
+    let empty = try read(ical.Component { name: "VCALENDAR", properties: [simple("VERSION", "2.0")], components: [] }, [])
+    let c = try empty.receiving(b, "lesson")
+    expect c.problems.len == 0 and (try walls(c)) == (try walls(b)) and c.source.components.len == 3
+    expect (c.receiving(b, "lesson") catch why { simple_book(why) }).problems[0].why == "there is an event lesson already"
+    let key = try at("20260309T220000Z")
+    let d = try b.apart("lesson", key, "alone", 0)
+    expect (try walls(d)) == (try walls(b)) and d.events.any(fn(e) = e.uid == "alone" and not e.repeats and e.place == "Room 1; upstairs")
 }

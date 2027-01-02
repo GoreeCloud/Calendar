@@ -1,14 +1,13 @@
 # Planned features
 
-Internal document revision: rev.3. External version: 0.1.0. Last edited: 2026-12-27T14:30:17+00:00.
+Internal document revision: rev.4. External version: 0.1.0. Last edited: 2027-01-02T12:35:59+00:00.
 
 ## Next in the core
 
-1. **This and all later occurrences:** split a series, so that the days before stay as they were. Accepted when both parts together show the same days as before the change.
-2. **Reminders** (VALARM). Accepted when each one is found at the right moment, also when the clocks change, and after an occurrence was moved.
-3. **Storage on the device,** with a list of changes that still have to be sent. Accepted when a change survives a crash and nothing is lost or sent twice.
+1. **Reminders** (VALARM). Accepted when each one is found at the right moment, also when the clocks change, and after an occurrence was moved.
+2. **Storage on the device,** with a list of changes that still have to be sent. Accepted when a change survives a crash and nothing is lost or sent twice.
 
-Zones that are known only by name wait for [Codi #45](https://github.com/GoreeCloud/codi/issues/45). Dates, rules, time zones, files and events are built: see [Implemented features](IMPLEMENTED%20FEATURES.md). Editing them on a screen is not.
+Zones that are known only by name wait for [Codi #45](https://github.com/GoreeCloud/codi/issues/45). Dates, rules, time zones, files and events are built: see [Implemented features](IMPLEMENTED%20FEATURES.md). The engine can change them, and the web app can't yet.
 
 ## The whole product
 

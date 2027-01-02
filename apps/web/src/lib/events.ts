@@ -1,6 +1,6 @@
 import { clock, type Day, type Wall } from './dates.ts';
 
-export type Hit = { key: string; owner: string; uid: string; title: string; place: string; start: Wall; end: Wall; wholeDay: boolean; repeats: boolean; cancelled: boolean; busy: boolean };
+export type Hit = { key: string; owner: string; uid: string; title: string; place: string; start: Wall; end: Wall; wholeDay: boolean; repeats: boolean; occurrence: string; cancelled: boolean; busy: boolean };
 export type Gap = { start: Wall; end: Wall };
 
 // The last day on which an event is still seen. One that ends at midnight does not reach into the next day.
