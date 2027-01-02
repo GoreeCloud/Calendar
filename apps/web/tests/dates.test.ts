@@ -4,7 +4,7 @@ import { clock, dateInput, dayOf, near, otherMonth, parts, readDate, readTime, r
 import { blocks, lastDay, long, ribbons, when, type Hit } from '../src/lib/events.ts';
 
 const at = (text: string) => readWall(text);
-const hit = (uid: string, start: string, end: string, wholeDay = false): Hit => ({ key: `${uid}/${start}`, owner: 'A', uid, title: uid, place: '', start: at(start), end: at(end), wholeDay, repeats: false, cancelled: false, busy: true });
+const hit = (uid: string, start: string, end: string, wholeDay = false): Hit => ({ key: `${uid}/${start}`, owner: 'A', uid, title: uid, place: '', start: at(start), end: at(end), wholeDay, repeats: false, occurrence: '', cancelled: false, busy: true });
 
 test('days and weeks', () => {
   assert.deepEqual(parts(dayOf(2028, 2, 29)), { year: 2028, month: 2, day: 29 }); assert.deepEqual(parts(dayOf(1969, 12, 31)), { year: 1969, month: 12, day: 31 });

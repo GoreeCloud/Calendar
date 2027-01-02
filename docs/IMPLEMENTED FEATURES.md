@@ -1,6 +1,6 @@
 # Implemented features
 
-Internal document revision: rev.5. External version: 0.1.0. Last edited: 2027-01-02T08:31:37+00:00.
+Internal document revision: rev.6. External version: 0.1.0. Last edited: 2027-01-02T12:35:59+00:00.
 
 Only what is built, merged and tested. There is a core, and a web app that shows it with invented data. There is no server, storage, release or published site yet.
 
@@ -11,11 +11,11 @@ Only what is built, merged and tested. There is a core, and a web app that shows
 | Repeating events | RRULE, RDATE and EXDATE for whole days, floating and UTC times | 10 test groups, and 1,000 random rules compared with an outside reference |
 | iCalendar files, outer form | Read and write lines, parameters and parts without losing what is unknown | 6 test groups, with broken and hostile files |
 | Time zones | Zones that a file carries: skipped and double hours, and the starts of an event | 6 test groups, and 2,419 questions compared with the IANA database. On December 27, 2026, all 597 zones of the database (version 2026f) were compared, and 15,814 of 15,814 answers agreed. |
-| Several people together | What happens for everybody in a stretch of time, and when nobody has plans. Built for web pages too | 9 test groups. The page, the program and a second calculation agree for random calendars, and it runs in Chrome under a strict content security policy |
+| Several people together | What happens for everybody in a stretch of time, and when nobody has plans. An event can be added, changed, removed, or given to another person. Built for web pages too | 13 test groups. The page, the program and a second calculation agree for random calendars, and it runs in Chrome under a strict content security policy |
 | Web app, with invented data | Month, week, day with people side by side, list, search, one event, new event with a warning about clashes, delete with undo, and a light and a dark look. It fits phones and computers, works without a connection after the first visit, and says so when a calendar can’t be read | 16 tests on a phone and on a computer, in Chrome, Firefox and WebKit |
 | Free time of one calendar | Only the gaps, without titles. It fails when a calendar is incomplete | 1 test group |
-| Events | Read them from a file, find what happens in a stretch of time, and add, change or remove an event or one occurrence | 13 test groups, and 400 random calendars compared with another program |
+| Events | Read them from a file, find what happens in a stretch of time, and add, change or remove an event, one occurrence, this and all later ones, or a whole series | 19 test groups. 400 random calendars and 10,000 random changes compared with another program |
 
 **Platforms:** tested on Linux. The part for several people is also built as WebAssembly, and tested in Node and Chrome. The web app is tested in Chrome, Firefox and WebKit on Linux. No other platform has been built or tried.
 
-**Limits:** no change of this and all later occurrences, no reminders and guests, no change of an event in the web app, and no zones that are known only by name. [Core foundation](CORE%20FOUNDATION.md) has the details, and [Testing](TESTING.md) the way it is checked.
+**Limits:** no reminders and guests, no change of an event in the web app, and no zones that are known only by name. [Core foundation](CORE%20FOUNDATION.md) has the details, and [Testing](TESTING.md) the way it is checked.

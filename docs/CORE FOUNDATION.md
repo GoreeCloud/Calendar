@@ -1,6 +1,6 @@
 # Core foundation
 
-Internal document revision: rev.5. External version: 0.1.0. Last edited: 2027-01-02T07:40:25+00:00.
+Internal document revision: rev.6. External version: 0.1.0. Last edited: 2027-01-02T12:35:59+00:00.
 
 What the Calendar core does today, how it behaves and what it leaves to others. Everything here is original Codi code. No third-party source is imported.
 
@@ -71,7 +71,8 @@ The engine reads the value of an RRULE and lists the starts of an event in a win
 - **Series and single occurrences:** a changed occurrence takes the place of the old one, also when it was moved or cancelled. If an event is there twice, the one with the higher SEQUENCE counts, and that is reported.
 - **Whole days and times without a zone** are those of the person who looks. A whole day can have 23 or 25 hours.
 - **Lengths** follow RFC 5545. With an end (DTEND), every occurrence takes exactly the same time. With a length in days (DURATION), a day stays a day when the clocks change.
-- **Changing:** add, change and remove an event, change one occurrence, or leave one out. Each change gives a new calendar and keeps the old one, so it can be undone. An event that could not be saved and read back the same is refused.
+- **Changing:** add, change and remove an event. In a series, that is possible for one occurrence, for this and all later ones, or for all. The later ones become an event of their own, with their exceptions and with what is left of COUNT. An occurrence that was changed before keeps what is its own. An event can also go to another person's calendar.
+- **What is refused:** moving a whole series when its rule can't say the new days, such as “the first Monday” to a Tuesday, or when it repeats every hour or faster. One occurrence can still be moved. Each change gives a new calendar and keeps the old one, so it can be undone. An event that could not be saved and read back the same is refused.
 - **Bounded:** 50,000 events in a file, 10,000 occurrences of one event and 100,000 of all in one question. Each event has a limit on work, and all share one too. An event that is too much, such as one that repeats every second, is named, and the others are shown.
 
 ### Free time of one calendar
@@ -91,7 +92,7 @@ The engine reads the value of an RRULE and lists the starts of an event in a win
 
 ## Not built
 
-Changing this and all later occurrences, reminders and guests, RDATE with a period, storage, DAV, reservations and screens. `engine/desk.codi` is ready for a page, but no page uses it yet. A zone that is known only by its name can't be used yet: Codi has no time zone database ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)). A local time is never quietly treated as UTC.
+Reminders and guests, RDATE with a period, storage, DAV and reservations. A zone that is known only by its name can't be used yet: Codi has no time zone database ([Codi #45](https://github.com/GoreeCloud/codi/issues/45)). A local time is never quietly treated as UTC.
 
 [Testing](TESTING.md) says how all of this is checked.
 

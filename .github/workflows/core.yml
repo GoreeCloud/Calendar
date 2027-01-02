@@ -25,7 +25,7 @@ jobs:
       - name: Test calendar foundation
         run: |
           C="$RUNNER_TEMP/codi/target/release/codi"
-          for f in calendar recurrence ical zone event desk expand zones events desks; do
+          for f in calendar recurrence ical zone event desk expand zones events edits desks; do
             "$C" format --check "engine/$f.codi"
             "$C" check "engine/$f.codi"
           done

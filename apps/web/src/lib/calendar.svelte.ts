@@ -4,7 +4,7 @@ import { parts, readWall, wallText, weekOf, weeksOf, type Day, type Wall } from 
 import { length, lastDay, long, type Gap, type Hit } from './events.ts';
 import { household, people, zone } from './household.ts';
 
-type Told = { owner: string; uid: string; title: string; place: string; start: string; end: string; wholeDay: boolean; busy: boolean; repeats: boolean; cancelled: boolean };
+type Told = { owner: string; uid: string; title: string; place: string; start: string; end: string; wholeDay: boolean; busy: boolean; repeats: boolean; occurrence: string; cancelled: boolean };
 export type Trouble = { owner: string; uid: string; why: string };
 export type Draft = { owner: string; title: string; place: string; day: Day; from: number; to: number };
 export type Find = { text: string; ahead: boolean; month: boolean; place: boolean; who: string; most: number };
@@ -83,9 +83,9 @@ export class Calendar {
   }
   add(d: Draft) {
     const now = new Date().toISOString().replace(/[-:]|\.\d+/g, '');
-    this.#change(d.owner, `Saved “${d.title.trim()}”`, (desk) => desk.add(d.owner, crypto.randomUUID(), d.title, d.place, wallText({ day: d.day, minute: d.from }), wallText({ day: d.day, minute: d.to }), now));
+    this.#change(d.owner, `Saved “${d.title.trim()}”`, (desk) => desk.add(d.owner, crypto.randomUUID(), d.title, d.place, '', wallText({ day: d.day, minute: d.from }), wallText({ day: d.day, minute: d.to }), '', now));
     this.day = d.day;
   }
-  remove(h: Hit) { this.#change(h.owner, `Deleted “${h.title}”`, (desk) => desk.remove(h.owner, h.uid)); }
+  remove(h: Hit) { this.#change(h.owner, `Deleted “${h.title}”`, (desk) => desk.remove(h.owner, h.uid, h.occurrence, 'all', new Date().toISOString().replace(/[-:]|\.\d+/g, ''))); }
 }
 export const tone = (owner: string) => people.find((p) => p.id === owner)?.tone ?? 'gray';
