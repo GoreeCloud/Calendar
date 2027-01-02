@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Keeps calendars in a database on this device, with the changes that still have to be sent.
+//
+// Either all of a step is saved or nothing, also if the power fails. What was being sent is saved before it is sent.
+use std.sqlite
+use sync
+
+// Brings the tables up to date. Only ever add a step at the end.
+pub fn prepare(db: sqlite.Database) -> ! {
+    let done = try db.upgrade([
+        "create table calendars (id integer primary key, name text not null unique, token text not null default '') strict",
+        "create table events (calendar integer not null references calendars (id) on delete cascade, file text not null, row text not null, primary key (calendar, file)) strict, without rowid"
+    ])
+}
+// The number of a calendar. It is made if it is not there. `name` is what tells it from others, such as its address.
+pub fn calendar(db: sqlite.Database, name: Text) -> Int! {
+    if name == "" { fail "a calendar needs a name" }
+    return try db.change(fn(t) -> Int! {
+        let made = try t.run("insert into calendars (name) values ({name}) on conflict (name) do nothing")
+        return try (try (try t.first("select id from calendars where name = {name}")).or_fail("the calendar was not saved")).int("id")
+    })
+}
+pub struct Kept { pub sync: sync.Sync, pub token: Text }
+pub fn load(db: sqlite.Database, id: Int) -> Kept! {
+    let c = try (try db.first("select token from calendars where id = {id}")).or_fail("there is no such calendar")
+    var s = sync.Sync.new()
+    for r in try db.rows("select row from events where calendar = {id} order by file") { try s.load(try r.text("row")) }
+    return Kept { sync: s, token: try c.text("token") }
+}
+// Saves what has changed since the last time.
+pub fn save(db: sqlite.Database, id: Int, var k: Kept) -> ! {
+    let names = k.sync.taken_touched()
+    let token = k.token
+    let rows = names.map(fn(n) = k.sync.row(n))
+    try db.change(fn(t) -> ! {
+        let c = try t.run("update calendars set token = {token} where id = {id}")
+        if c.changed != 1 { fail "there is no such calendar" }
+        for i in 0..names.len {
+            let name = names[i]
+            let row = rows[i]
+            if row == "" { let gone = try t.run("delete from events where calendar = {id} and file = {name}") } else { let put = try t.run("insert into events (calendar, file, row) values ({id}, {name}, {row}) on conflict (calendar, file) do update set row = excluded.row") }
+        }
+    })
+}
+
+const SWIM = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:swim\r\nSUMMARY:It's \"Swim\" äö\r\nDTSTART:20270114T160000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+test "a calendar is saved and comes back" {
+    try sqlite.in_memory(fn(db) -> ! {
+        try prepare(db)
+        try prepare(db)
+        let id = try calendar(db, "https://dav.example/me/plans/")
+        expect (try calendar(db, "https://dav.example/me/plans/")) == id and (try calendar(db, "other")) != id
+        var k = try load(db, id)
+        try k.sync.take("", SWIM)
+        try k.sync.going("swim.ics")
+        k.token = "t1"
+        try save(db, id, var k)
+        let again = try load(db, id)
+        expect again.token == "t1" and again.sync.row("swim.ics") == k.sync.row("swim.ics") and (try again.sync.file()).contains("It's \"Swim\" äö")
+        expect (try (try load(db, try calendar(db, "other"))).sync.file()).contains("Swim") == false
+        // What is gone is gone in the database too.
+        try k.sync.missing("swim.ics")
+        try k.sync.take(try k.sync.file(), "")
+        try save(db, id, var k)
+        expect (try db.rows("select file from events")).len == 0
+    })
+}

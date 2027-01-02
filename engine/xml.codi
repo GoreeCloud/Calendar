@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Reads the small part of XML that CalDAV needs: parts inside parts, their names with the namespace, and their text.
+//
+// It is strict. What comes from a server could be made by anybody, so there are no document types, no entities of one's own,
+// and limits for size and depth. What is not well formed is an error and never a guess.
+
+pub struct Node { pub space: Text, pub name: Text, pub text: Text, pub nodes: List[Node] }
+// A part that is still open. `prefixes` are the namespaces that count inside of it.
+struct Open { raw: Text, space: Text, name: Text, pieces: List[Text], nodes: List[Node], prefixes: Map[Text, Text] }
+
+const MOST_BYTES = 67108864
+const MOST_DEPTH = 40
+const MOST_NODES = 2000000
+const MOST_NAMES = 50
+
+pub fn parse(source: Text) -> Node! {
+    if source.len > MOST_BYTES { fail "this XML is too large" }
+    var at = if source.len >= 3 and source.byte(0) == 239 and source.byte(1) == 187 and source.byte(2) == 191 { 3 } else { 0 }
+    var open: List[Open] = []
+    var root: Node? = Option.None
+    var count = 0
+    if source.slice(at, at + 5 - over(source, at + 5)) == "<?xml" {
+        let end = try find(source, "?>", at, "this XML ends too early")
+        at = end + 2
+    }
+    while at < source.len {
+        if source.byte(at) != 60 {
+            var to = at
+            while to < source.len and source.byte(to) != 60 { to += 1 }
+            let words = source.slice(at, to)
+            if open.len == 0 { if words.trim() != "" { fail "there is text outside of everything" } } else { open[open.len - 1].pieces.push(try plain(words)) }
+            at = to
+        } else {
+            if begins(source, at, "<!--") {
+                at = (try find(source, "-->", at + 4, "a comment does not end")) + 3
+            } else {
+                if begins(source, at, "<![CDATA[") {
+                    if open.len == 0 { fail "there is text outside of everything" }
+                    let end = try find(source, "]]>", at + 9, "a part does not end")
+                    open[open.len - 1].pieces.push(source.slice(at + 9, end))
+                    at = end + 3
+                } else {
+                    if begins(source, at, "<!") or begins(source, at, "<?") { fail "this XML has a document type or an instruction, which is not taken" }
+                    if begins(source, at, "</") {
+                        let end = try find(source, ">", at, "this XML ends too early")
+                        let raw = source.slice(at + 2, end).trim()
+                        if open.len == 0 or open[open.len - 1].raw != raw { fail "</{raw.slice(0, if raw.len < 60 { raw.len } else { 60 })}> does not close what is open" }
+                        let o = open.pop()
+                        let node = Node { space: o.space, name: o.name, text: o.pieces.join(""), nodes: o.nodes }
+                        if open.len > 0 { open[open.len - 1].nodes.push(node) } else { root = Option.Some(node) }
+                        at = end + 1
+                    } else {
+                        if root.is_some() { fail "there is more than one part at the top" }
+                        if open.len >= MOST_DEPTH { fail "parts are inside each other too deep" }
+                        count += 1
+                        if count > MOST_NODES { fail "this XML has too many parts" }
+                        let tag = try read_tag(source, at + 1, if open.len > 0 { open[open.len - 1].prefixes } else { Map.new() })
+                        at = tag.end
+                        if tag.empty {
+                            let node = Node { space: tag.part.space, name: tag.part.name, text: "", nodes: [] }
+                            if open.len > 0 { open[open.len - 1].nodes.push(node) } else { root = Option.Some(node) }
+                        } else { open.push(tag.part) }
+                    }
+                }
+            }
+        }
+    }
+    if open.len > 0 { fail "<{open[open.len - 1].raw}> is not closed" }
+    return try root.or_fail("this is not XML")
+}
+fn over(t: Text, at: Int) -> Int = if at > t.len { at - t.len } else { 0 }
+fn begins(t: Text, at: Int, start: Text) -> Bool {
+    if at + start.len > t.len { return false }
+    for i in 0..start.len { if t.byte(at + i) != start.byte(i) { return false } }
+    return true
+}
+fn find(t: Text, part: Text, from: Int, why: Text) -> Int! {
+    for i in from..t.len { if t.byte(i) == part.byte(0) and begins(t, i, part) { return i } }
+    fail why
+}
+fn is_space(b: Int) -> Bool = b == 32 or b == 9 or b == 10 or b == 13
+fn is_name_byte(b: Int) -> Bool = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 58) or b == 45 or b == 46 or b == 95 or b > 127
+
+struct Tag { part: Open, empty: Bool, end: Int }
+fn read_tag(t: Text, from: Int, outer: Map[Text, Text]) -> Tag! {
+    var at = from
+    while at < t.len and is_name_byte(t.byte(at)) { at += 1 }
+    let raw = t.slice(from, at)
+    if raw == "" { fail "a part has no name" }
+    var prefixes = outer
+    var names: List[Text] = []
+    while true {
+        let before = at
+        while at < t.len and is_space(t.byte(at)) { at += 1 }
+        if at >= t.len { fail "this XML ends too early" }
+        let b = t.byte(at)
+        if b == 62 or b == 47 {
+            if b == 47 and not begins(t, at, "/>") { fail "a part is not written well" }
+            let split = raw.find(":")
+            let prefix = if split < 0 { "" } else { raw.slice(0, split) }
+            let name = raw.slice(split + 1, raw.len)
+            if name == "" or name.contains(":") { fail "<{raw}> is not a name" }
+            if prefix != "" and not prefixes.has(prefix) { fail "nobody has said what `{prefix}` means" }
+            return Tag { part: Open { raw: raw, space: prefixes.get(prefix).otherwise(""), name: name, pieces: [], nodes: [], prefixes: prefixes }, empty: b == 47, end: at + (if b == 47 { 2 } else { 1 }) }
+        }
+        if before == at { fail "a part is not written well" }
+        let start = at
+        while at < t.len and is_name_byte(t.byte(at)) { at += 1 }
+        let name = t.slice(start, at)
+        while at < t.len and is_space(t.byte(at)) { at += 1 }
+        if name == "" or at >= t.len or t.byte(at) != 61 { fail "a part is not written well" }
+        at += 1
+        while at < t.len and is_space(t.byte(at)) { at += 1 }
+        if at >= t.len or (t.byte(at) != 34 and t.byte(at) != 39) { fail "a part is not written well" }
+        let end = try find(t, t.slice(at, at + 1), at + 1, "this XML ends too early")
+        let value = t.slice(at + 1, end)
+        if value.contains("<") { fail "a part is not written well" }
+        if names.contains(name) { fail "`{name}` is there twice" }
+        names.push(name)
+        if names.len > MOST_NAMES { fail "a part has too many names" }
+        if name == "xmlns" { prefixes.set("", try plain(value)) } else {
+            if name.starts_with("xmlns:") { prefixes.set(name.slice(6, name.len), try plain(value)) }
+        }
+        at = end + 1
+    }
+}
+// Turns `&amp;` and `&#38;` into what they mean.
+fn plain(t: Text) -> Text! {
+    if not t.contains("&") { return t }
+    var out: List[Text] = []
+    var from = 0
+    var at = 0
+    while at < t.len {
+        if t.byte(at) == 38 {
+            out.push(t.slice(from, at))
+            var end = at + 1
+            while end < t.len and end < at + 12 and t.byte(end) != 59 { end += 1 }
+            if end >= t.len or t.byte(end) != 59 { fail "a sign is not written well" }
+            out.push(try sign(t.slice(at + 1, end)))
+            at = end
+            from = end + 1
+        }
+        at += 1
+    }
+    out.push(t.slice(from, t.len))
+    return out.join("")
+}
+fn sign(name: Text) -> Text! {
+    match name {
+        "amp" => return "&",
+        "lt" => return "<",
+        "gt" => return ">",
+        "quot" => return "\"",
+        "apos" => return "'",
+        _ => {}
+    }
+    if not name.starts_with("#") or name.len < 2 { fail "`&{name};` is not known" }
+    var n = 0
+    let hex = name.slice(1, 2) == "x"
+    if hex and name.len < 3 { fail "`&{name};` is not a number" }
+    for i in (if hex { 2 } else { 1 })..name.len {
+        let b = name.byte(i)
+        let d = if b >= 48 and b <= 57 { b - 48 } else { if hex and b >= 97 and b <= 102 { b - 87 } else { if hex and b >= 65 and b <= 70 { b - 55 } else { -1 } } }
+        if d < 0 { fail "`&{name};` is not a number" }
+        n = n * (if hex { 16 } else { 10 }) + d
+    }
+    if (n < 32 and n != 9 and n != 10 and n != 13) or n > 1114111 or (n >= 55296 and n <= 57343) { fail "`&{name};` is not a letter" }
+    if n < 128 { return try Text.from_bytes([n]) }
+    if n < 2048 { return try Text.from_bytes([192 + n / 64, 128 + n % 64]) }
+    if n < 65536 { return try Text.from_bytes([224 + n / 4096, 128 + n / 64 % 64, 128 + n % 64]) }
+    return try Text.from_bytes([240 + n / 262144, 128 + n / 4096 % 64, 128 + n / 64 % 64, 128 + n % 64])
+}
+// Makes any text safe between two tags.
+pub fn escape(t: Text) -> Text = t.split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;").split("\r").join("&#13;")
+
+pub fn Node.all(n: Node, space: Text, name: Text) -> List[Node] = n.nodes.filter(fn(x) = x.space == space and x.name == name)
+pub fn Node.one(n: Node, space: Text, name: Text) -> Node? = n.nodes.find(fn(x) = x.space == space and x.name == name)
+
+fn told(source: Text) -> Text {
+    let n = parse(source) catch why { return "error: {why}" }
+    return shown(n)
+}
+fn shown(n: Node) -> Text = "{n.space}|{n.name}[{n.text}]" + n.nodes.map(fn(x) = "({shown(x)})").join("")
+test "names and their namespaces" {
+    expect told("<?xml version=\"1.0\"?>\n<a xmlns=\"DAV:\" xmlns:c='urn:c'><c:b/><d> x </d><e xmlns=\"urn:e\"><f/></e><g/></a>\n") == "DAV:|a[](urn:c|b[])(DAV:|d[ x ])(urn:e|e[](urn:e|f[]))(DAV:|g[])"
+    expect told("<D:a xmlns:D=\"DAV:\" other=\"1 > 0\"><D:b></D:b ></D:a>") == "DAV:|a[](DAV:|b[])"
+}
+test "text, signs and the parts that are taken as they are" {
+    expect told("<a>1 &lt; 2 &amp;amp; &quot;&#39;&#x20AC;&#128512;<!-- <b> --><![CDATA[<&amp;]]></a>") == "|a[1 < 2 &amp; \"'€😀<&amp;]"
+    expect escape("a<b>&\r\n") == "a&lt;b&gt;&amp;&#13;\n" and told("<a>{escape("<&]]>\r\n")}</a>") == "|a[<&]]>\r\n]"
+}
+test "what is not well formed, or could do harm, is refused" {
+    for bad in ["", "x", "<a>", "</a>", "<a></b>", "<a/><b/>", "<a/>x", "<a b></a>", "<a b=c/>", "<a b=\"1\"c=\"2\"/>", "<a b=\"1\" b=\"2\"/>", "<a b=\"<\"/>", "<x:a/>", "<a:b:c xmlns:a=\"1\"/>", "<a", "<a b=\"", "<a>&what;</a>", "<a>&amp</a>", "<a>&#0;</a>", "<a>&#xD800;</a>", "<a>&#x;</a>", "<a>&#99999999;</a>", "<a><!-- </a>", "<a><![CDATA[</a>", "<!DOCTYPE a [<!ENTITY b \"c\">]><a>&b;</a>", "<a><?php ?></a>", "<>", "< a/>", "<a/ >"] { expect told(bad).starts_with("error: ") }
+    var deep = ""
+    for _ in 0..50 { deep = deep + "<a>" }
+    expect told(deep) == "error: parts are inside each other too deep"
+}

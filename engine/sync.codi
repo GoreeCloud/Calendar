@@ -203,19 +203,31 @@ fn plain_name(uid: Text) -> Text {
 
 // What to ask the server next, or nothing. `ask` is `get`, `put` or `delete`. A `put` with an empty `etag` may only make a
 // new file (If-None-Match: *). Everything else may only happen to the version with that `etag` (If-Match).
-export fn Sync.next(s: Sync) -> Text {
+pub struct Ask { pub ask: Text, pub href: Text, pub etag: Text, pub body: Text }
+pub fn Sync.want(s: Sync) -> Ask? {
     for i in s.items {
-        if i.check { return asking(i, "get", "") }
+        if i.check { return Option.Some(Ask { ask: "get", href: i.href, etag: i.etag, body: "" }) }
         if not i.clash.is_some() and i.refused == "" and not alike(i.known, i.mine) {
             match i.mine {
-                Some(text) => return asking(i, "put", text),
-                None => return asking(i, "delete", "")
+                Some(text) => return Option.Some(Ask { ask: "put", href: i.href, etag: i.etag, body: text }),
+                None => return Option.Some(Ask { ask: "delete", href: i.href, etag: i.etag, body: "" })
             }
         }
     }
-    return ""
+    return Option.None
 }
-fn asking(i: Item, ask: Text, body: Text) -> Text = json.write(json.Json.Object([json.field("ask", json.Json.Text(ask)), json.field("href", json.Json.Text(i.href)), json.field("etag", json.Json.Text(i.etag)), json.field("body", json.Json.Text(body))]), 0)
+// The files that have to be asked for, to get many of them in one go.
+pub fn Sync.gets(s: Sync, most: Int) -> List[Text] {
+    var out: List[Text] = []
+    for i in s.items { if i.check and out.len < most { out.push(i.href) } }
+    return out
+}
+export fn Sync.next(s: Sync) -> Text {
+    match s.want() {
+        Some(a) => return json.write(json.Json.Object([json.field("ask", json.Json.Text(a.ask)), json.field("href", json.Json.Text(a.href)), json.field("etag", json.Json.Text(a.etag)), json.field("body", json.Json.Text(a.body))]), 0),
+        None => return ""
+    }
+}
 
 // Says that a change is about to be sent. Save after this, and only then send it.
 export fn Sync.going(var s: Sync, href: Text) -> ! {
@@ -352,38 +364,39 @@ fn Sync.gone(var s: Sync, at: Int) {
 // If nearly everything seems to be gone, nothing happens, unless `sure` says that a person has confirmed it.
 export fn Sync.heard(var s: Sync, list: Text, sure: Bool) -> Int! {
     let j = try json.parse(list)
-    var seen: Map[Text, Text] = Map.new()
-    var order: List[Text] = []
+    var seen: List[Seen] = []
+    var gone: List[Text] = []
     match j.get("seen") {
         Some(l) => match l {
-            List(all) => for x in all {
-                let href = try text_in(x, "href")
-                if not is_place(href) { fail "the server sent a name that is not one: {json.quoted(href)}" }
-                let etag = try text_in(x, "etag")
-                if etag == "" { fail "{href} has no etag" }
-                if not seen.has(href) { order.push(href) }
-                seen.set(href, etag)
-            },
+            List(all) => for x in all { seen.push(Seen { href: try text_in(x, "href"), etag: try text_in(x, "etag") }) },
             _ => fail "`seen` is a list"
         },
         None => fail "`seen` is missing"
     }
+    match j.get("gone") {
+        Some(l) => match l {
+            List(all) => for x in all { match x { Text(href) => gone.push(href), _ => fail "`gone` is a list of names" } },
+            _ => fail "`gone` is a list of names"
+        },
+        None => {}
+    }
+    return try s.hear(seen, gone, match j.get("whole") { Some(w) => w == json.Json.Bool(true), None => false }, sure)
+}
+pub struct Seen { pub href: Text, pub etag: Text }
+// The same for programs in Codi.
+pub fn Sync.hear(var s: Sync, list: List[Seen], gone: List[Text], whole: Bool, sure: Bool) -> Int! {
+    var seen: Map[Text, Text] = Map.new()
+    var order: List[Text] = []
+    for x in list {
+        if not is_place(x.href) { fail "the server sent a name that is not one: {json.quoted(x.href)}" }
+        if x.etag == "" { fail "{x.href} has no etag" }
+        if not seen.has(x.href) { order.push(x.href) }
+        seen.set(x.href, x.etag)
+    }
     if order.len > MOST_ITEMS { fail "there are too many events" }
     var lost: List[Int] = []
-    let whole = match j.get("whole") { Some(w) => match w { Bool(b) => b, _ => false }, None => false }
     if whole { for i in 0..s.items.len { if is_there(s.items[i]) and not seen.has(s.items[i].href) { lost.push(i) } } } else {
-        match j.get("gone") {
-            Some(l) => match l {
-                List(all) => for x in all {
-                    match x {
-                        Text(href) => { if s.places.has(href) and not seen.has(href) { lost.push(s.places.get(href).otherwise(0)) } },
-                        _ => fail "`gone` is a list of names"
-                    }
-                },
-                _ => fail "`gone` is a list of names"
-            },
-            None => {}
-        }
+        for href in gone { if s.places.has(href) and not seen.has(href) { lost.push(s.places.get(href).otherwise(0)) } }
     }
     let there = s.items.filter(fn(i) = is_there(i)).len
     if not sure and lost.len > MANY and lost.len * 2 > there { fail "{lost.len} of {there} events seem to be deleted on the server" }
@@ -417,10 +430,10 @@ fn text_in(j: json.Json, name: Text) -> Text! {
         None => fail "`{name}` is missing"
     }
 }
-// A name of a file, and never a way to another place.
-fn is_place(t: Text) -> Bool {
+// A name of a file, and never a way to another place. It is the name itself, without the `%20` of an address.
+pub fn is_place(t: Text) -> Bool {
     if t.len == 0 or t.len > 500 or t == "." or t == ".." { return false }
-    for i in 0..t.len { if t.byte(i) < 33 or t.byte(i) == 47 or t.byte(i) == 92 or t.byte(i) == 63 or t.byte(i) == 35 or t.byte(i) == 127 { return false } }
+    for i in 0..t.len { if t.byte(i) < 32 or t.byte(i) == 47 or t.byte(i) == 92 or t.byte(i) == 127 { return false } }
     return true
 }
 
@@ -477,8 +490,9 @@ export fn Sync.state(s: Sync) -> Text {
 // Keeping it. Each event is a row of its own, so that a small change is a small one in the storage too.
 
 // The names of the rows that have changed since the last time, as JSON. A row that `row` does not know is deleted.
-export fn Sync.touched(var s: Sync) -> Text {
-    let out = json.write(json.texts(s.touched), 0)
+export fn Sync.touched(var s: Sync) -> Text = json.write(json.texts(s.taken_touched()), 0)
+pub fn Sync.taken_touched(var s: Sync) -> List[Text] {
+    let out = s.touched
     s.touched = []
     s.marked = Set.new()
     return out
@@ -736,7 +750,7 @@ test "what the server refuses, and what can not be read, does not stop the rest"
 }
 test "names on the server are never a way to another place" {
     var s = Sync.new()
-    for bad in ["", ".", "..", "a/b.ics", "a\\\\b", "a b.ics", "a?b", "a#b"] {
+    for bad in ["", ".", "..", "a/b.ics", "a\\\\b", "a\\nb"] {
         let why = hearing(var s, "\{\"seen\": [\{\"href\": \"{bad}\", \"etag\": \"1\"}]}", false)
         expect why.starts_with("the server sent a name that is not one")
     }

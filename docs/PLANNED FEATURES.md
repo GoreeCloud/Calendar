@@ -1,10 +1,10 @@
 # Planned features
 
-Internal document revision: rev.7. External version: 0.1.0. Last edited: 2027-01-02T13:41:15+00:00.
+Internal document revision: rev.8. External version: 0.1.0. Last edited: 2027-01-02T14:00:34+00:00.
 
 ## Next in the core
 
-1. **The connection to CalDAV:** ask a real server what the store of changes wants to know, and keep its rows in a database. Accepted when two devices stay in step over GoreeCloud DAV, also after broken connections.
+1. **Calendar's server:** people sign in with GoreeCloud Identity, and the web app shows their calendars from GoreeCloud DAV. Accepted when one person never sees what another did not share, and a change in the web app reaches another calendar app and comes back.
 2. **Reminding somebody** in an app. The engine finds the moments. Accepted when the reminder comes on time, also when the app is closed.
 
 Zones that are known only by name wait for [Codi #45](https://github.com/GoreeCloud/codi/issues/45). Dates, rules, time zones, files and events are built: see [Implemented features](IMPLEMENTED%20FEATURES.md).

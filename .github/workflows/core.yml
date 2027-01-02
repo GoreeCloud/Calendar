@@ -25,7 +25,7 @@ jobs:
       - name: Test calendar foundation
         run: |
           C="$RUNNER_TEMP/codi/target/release/codi"
-          for f in calendar recurrence ical zone event desk merge sync expand zones events edits desks; do
+          for f in calendar recurrence ical zone event desk merge sync xml caldav store dav expand zones events edits desks keep; do
             "$C" format --check "engine/$f.codi"
             "$C" check "engine/$f.codi"
           done
@@ -37,6 +37,10 @@ jobs:
           "$C" test engine/desk.codi --check-memory
           "$C" test engine/merge.codi --check-memory
           "$C" test engine/sync.codi --check-memory
+          "$C" test engine/xml.codi --check-memory
+          "$C" test engine/caldav.codi --check-memory
+          "$C" test engine/store.codi --check-memory
+          "$C" test engine/dav.codi --check-memory
       - name: Compare recurrence with the answers of python-dateutil
         run: |
           "$RUNNER_TEMP/codi/target/release/codi" build engine/expand.codi -o "$RUNNER_TEMP/expand"
@@ -68,6 +72,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/radicale"
           "$RUNNER_TEMP/radicale/bin/pip" install --quiet radicale==3.9.4
           node tests/sync_dav.mjs "$RUNNER_TEMP/sync" "$RUNNER_TEMP/radicale/bin/python"
+          "$RUNNER_TEMP/codi/target/release/codi" build engine/keep.codi -o "$RUNNER_TEMP/keep"
+          "$RUNNER_TEMP/radicale/bin/python" tests/dav_server.py "$RUNNER_TEMP/keep" 1 100
+          "$RUNNER_TEMP/radicale/bin/python" tests/dav_server.py "$RUNNER_TEMP/keep" "$GITHUB_RUN_ID" 100
       - name: Run the engine in a real browser
         run: node tests/desk_page.mjs "$RUNNER_TEMP/web"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0

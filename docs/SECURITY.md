@@ -1,6 +1,6 @@
 # Security
 
-Internal document revision: rev.4. External version: 0.1.0. Last edited: 2027-01-02T08:31:37+00:00.
+Internal document revision: rev.5. External version: 0.1.0. Last edited: 2027-01-02T14:00:34+00:00.
 
 ## What is built in today
 
@@ -11,6 +11,7 @@ Internal document revision: rev.4. External version: 0.1.0. Last edited: 2027-01
 - **No question runs without an end.** Text, results and work are limited. A rule that names every second of a year is refused after about 9 MB of memory, instead of filling 248 MB.
 - **No guessing between clocks.** A whole day, a floating time and a UTC time are never mixed.
 - **The web app** loads nothing from elsewhere, runs only the scripts of its own build, and keeps nothing but the chosen look. Text from a calendar is only ever shown as text. Files for use without a connection are checked against their SHA-256 before they are kept.
+- **The connection to a server** sends a password only encrypted or to the same computer, follows no redirect, and takes no answer about another place. Answers are read by a strict reader with limits for size and depth. The database can be read only by the person whose program made it. It is not encrypted.
 - **The repository:** CI uses pinned actions and a pinned compiler, and may only read. `main` needs a pull request and both checks, also from administrators. Secret scanning and private vulnerability reports are on.
 
 There is no server, sign-in, storage or network code yet, so nothing below is in place.

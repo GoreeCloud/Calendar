@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The language of CalDAV (RFC 4791) and of its lists of changes (RFC 6578): what is asked, and what an answer means.
+//
+// It opens no connection. Only files of the calendar that was asked about are taken from an answer.
+use std.http
+use sync
+use xml
+
+const DAV = "DAV:"
+const CAL = "urn:ietf:params:xml:ns:caldav"
+
+// What has changed since a `token`. `whole` says that it is a list of everything. With `more`, the server has cut the list,
+// and the rest comes with the new token.
+pub struct Changes { pub seen: List[sync.Seen], pub gone: List[Text], pub token: Text, pub whole: Bool, pub more: Bool }
+// A file of the calendar. Without a text, it is not there.
+pub struct File { pub name: Text, pub etag: Text, pub text: Text? }
+
+// The questions.
+pub fn changes_since(token: Text) -> Text = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:sync-collection xmlns:d=\"DAV:\"><d:sync-token>{xml.escape(token)}</d:sync-token><d:sync-level>1</d:sync-level><d:prop><d:getetag/></d:prop></d:sync-collection>"
+pub fn everything() -> Text = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:getetag/><d:resourcetype/></d:prop></d:propfind>"
+pub fn these(path: Text, names: List[Text]) -> Text {
+    let refs = names.map(fn(n) = "<d:href>{xml.escape(path + http.encode(n))}</d:href>").join("")
+    return "<?xml version=\"1.0\" encoding=\"utf-8\"?><c:calendar-multiget xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><d:getetag/><c:calendar-data/></d:prop>{refs}</c:calendar-multiget>"
+}
+
+// The answers. `path` is the path of the calendar, such as `/family/plans/`.
+pub fn read_changes(answer: Text, path: Text, whole: Bool) -> Changes! {
+    let root = try top(answer)
+    var out = Changes { seen: [], gone: [], token: text_of(root.one(DAV, "sync-token")), whole: whole, more: false }
+    for r in root.all(DAV, "response") {
+        let status = try status_of(r)
+        let name = try name_in(path, try href_of(r))
+        if name == "" {
+            // About the calendar itself. 507 says that the list was too long.
+            if status == 507 { out.more = true }
+        } else {
+            if status == 404 or status == 410 { out.gone.push(name) } else {
+                let found = try good(r)
+                let kind = found.one(DAV, "resourcetype")
+                let folder = match kind { Some(k) => k.nodes.len > 0, None => false }
+                if not folder {
+                    let etag = text_of(found.one(DAV, "getetag"))
+                    if etag == "" { fail "the server did not say the version of {name}" }
+                    out.seen.push(sync.Seen { href: name, etag: etag })
+                }
+            }
+        }
+    }
+    return out
+}
+pub fn read_files(answer: Text, path: Text) -> List[File]! {
+    var out: List[File] = []
+    for r in (try top(answer)).all(DAV, "response") {
+        let name = try name_in(path, try href_of(r))
+        let status = try status_of(r)
+        if name != "" {
+            if status == 404 or status == 410 { out.push(File { name: name, etag: "", text: Option.None }) } else {
+                let found = try good(r)
+                let etag = text_of(found.one(DAV, "getetag"))
+                let data = found.one(CAL, "calendar-data")
+                // A file that the server names and does not show is left open, and not taken for a missing one.
+                if etag != "" and data.is_some() { out.push(File { name: name, etag: etag, text: Option.Some(lines(text_of(data))) }) }
+            }
+        }
+    }
+    return out
+}
+// XML turns the end of a line into one sign. In a calendar file, it has two.
+fn lines(t: Text) -> Text = t.split("\r\n").join("\n").split("\n").join("\r\n")
+fn top(answer: Text) -> xml.Node! {
+    let root = try xml.parse(answer)
+    if root.space != DAV or root.name != "multistatus" { fail "the server did not answer as CalDAV" }
+    return root
+}
+fn text_of(n: xml.Node?) -> Text = match n { Some(x) => x.text, None => "" }
+fn href_of(r: xml.Node) -> Text! {
+    let h = text_of(r.one(DAV, "href")).trim()
+    if h == "" { fail "the server did not say which file it means" }
+    return h
+}
+// The status of the whole answer about one file, or 200 if each property has its own.
+fn status_of(r: xml.Node) -> Int! {
+    match r.one(DAV, "status") { Some(s) => return try number(s.text), None => return 200 }
+}
+fn number(line: Text) -> Int! {
+    let parts = line.trim().split(" ")
+    if parts.len < 2 or not parts[0].starts_with("HTTP/") or parts[1].len != 3 { fail "the server gave a status that is not one" }
+    return parts[1].parse_int() catch _ { fail "the server gave a status that is not one" }
+}
+// The properties that the server has found.
+fn good(r: xml.Node) -> xml.Node! {
+    var out = xml.Node { space: DAV, name: "prop", text: "", nodes: [] }
+    for p in r.all(DAV, "propstat") {
+        if (try status_of(p)) == 200 { match p.one(DAV, "prop") { Some(x) => for n in x.nodes { out.nodes.push(n) }, None => {} } }
+    }
+    return out
+}
+// The name of a file in the calendar, or nothing for the calendar itself. An answer about another place is an error.
+fn name_in(path: Text, href: Text) -> Text! {
+    var h = href
+    if h.contains("://") {
+        let from = h.find("://") + 3
+        let rest = h.slice(from, h.len)
+        let slash = rest.find("/")
+        if slash < 0 { fail "the server answered about another place" }
+        h = rest.slice(slash, rest.len)
+    }
+    let all = http.decode(h) catch _ { fail "the server sent an address that can not be read" }
+    let base = try http.decode(path)
+    if all == base or all + "/" == base { return "" }
+    if not all.starts_with(base) { fail "the server answered about another place" }
+    let name = all.slice(base.len, all.len)
+    if not sync.is_place(name) { fail "the server answered about another place" }
+    return name
+}
+
+const START = "<?xml version='1.0'?><multistatus xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">"
+fn changed(body: Text) -> Text {
+    let c = read_changes(START + body + "</multistatus>", "/me/my%20plans/", false) catch why { return "error: {why}" }
+    return "{c.seen.map(fn(s) = "{s.href}={s.etag}").join(",")} gone {c.gone.join(",")} token {c.token} {c.more}"
+}
+fn response(href: Text, rest: Text) -> Text = "<response><href>{href}</href>{rest}</response>"
+fn version(etag: Text) -> Text = "<propstat><prop><getetag>{etag}</getetag></prop><status>HTTP/1.1 200 OK</status></propstat>"
+test "a list of changes" {
+    let gone = "<status>HTTP/1.1 404 Not Found</status>"
+    expect changed(response("/me/my%20plans/a.ics", version("&quot;1&quot;")) + response("/me/my plans/b%20%26c.ics", gone) + response("https://dav.example/me/my%20plans/d.ics", version("W/2")) + "<sync-token>t&amp;1</sync-token>") == "a.ics=\"1\",d.ics=W/2 gone b &c.ics token t&1 false"
+    // The list was cut, and the calendar itself is in it.
+    expect changed(response("/me/my%20plans/", "<status>HTTP/1.1 507 Insufficient Storage</status>") + "<sync-token>2</sync-token>") == " gone  token 2 true"
+    expect changed(response("/me/my%20plans", version("x")) + response("/me/my%20plans/sub/", "<propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat>")) == "error: the server answered about another place"
+}
+test "an answer about another place, or one that is not clear, is refused" {
+    for bad in ["/me/other/a.ics", "/me/my%20plans/../other/a.ics", "/me/my%20plans/x%2Fa.ics", "/me/my%20plans/..", "/me/my%20plans/%zz", "https://evil.example", "a.ics", ""] { expect changed(response(bad, version("1"))).starts_with("error: ") }
+    expect changed(response("/me/my%20plans/a.ics", "")) == "error: the server did not say the version of a.ics"
+    expect changed(response("/me/my%20plans/a.ics", "<status>OK</status>")) == "error: the server gave a status that is not one"
+    let other = read_changes("<html xmlns=\"http://www.w3.org/1999/xhtml\"/>", "/", false) catch why { Changes { seen: [], gone: [], token: why, whole: false, more: false } }
+    expect other.token == "the server did not answer as CalDAV"
+}
+test "files" {
+    let body = START + response("/p/a%3F.ics", "<propstat><prop><getetag>1</getetag><C:calendar-data>BEGIN:VCALENDAR&#13;\nEND:VCALENDAR\n</C:calendar-data></prop><status>HTTP/1.1 200 OK</status></propstat>") + response("/p/b.ics", "<status>HTTP/1.1 404 Not Found</status>") + response("/p/c.ics", "<propstat><prop><C:calendar-data/></prop><status>HTTP/1.1 403 Forbidden</status></propstat>") + "</multistatus>"
+    let files = try read_files(body, "/p/")
+    expect files.len == 2 and files[0].name == "a?.ics" and files[0].etag == "1" and files[0].text == Option.Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")
+    expect files[1].name == "b.ics" and not files[1].text.is_some()
+    expect these("/p/", ["a b&.ics"]).contains("<d:href>/p/a%20b%26.ics</d:href>") and changes_since("<1>").contains("<d:sync-token>&lt;1&gt;</d:sync-token>")
+}
