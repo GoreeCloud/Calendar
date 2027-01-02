@@ -1,12 +1,14 @@
 # Changelogs
 
-Internal document revision: rev.4. External version: 0.1.0. Last edited: 2027-01-02T07:40:25+00:00.
+Internal document revision: rev.5. External version: 0.1.0. Last edited: 2027-01-02T08:31:37+00:00.
 
 There is no application release yet. These are changes to the source.
 
 ## 2027-01-02
 
-- **Several people together:** one place for a page to ask what happens for everybody, and when everyone is free. It is built for web pages, and tested in a real browser.
+- **A web app to look at:** month, week, day, list, search, one event and new event, on phones and computers, in light and dark. Codi’s engine works in the browser, with an invented household. Nothing is sent or kept.
+- **The engine for pages** can also add and remove an event, give back a whole calendar, and tell what the clock on the wall shows.
+- **Several people together:** one place for a page to ask what happens for everybody, and when everyone is free. It is built for web pages, and tested in a real browser ([#9](https://github.com/GoreeCloud/Calendar/pull/9)).
 - **Free time of one calendar** ([#8](https://github.com/GoreeCloud/Calendar/pull/8)): only the gaps, without titles, and never from an incomplete calendar.
 - **Codi 0.0.35** builds the engine now. It repairs a fault with loops that never end, in programs for browsers.
 
