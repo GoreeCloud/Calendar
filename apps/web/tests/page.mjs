@@ -16,7 +16,7 @@ for (const engine of engines) {
     const phone = kind === 'phone', size = phone ? { width: 390, height: 844 } : { width: 1440, height: 900 };
     async function open(more = {}, before = undefined, time = '2027-01-14T19:18:00Z') {
       const context = await browser.newContext({ viewport: size, timezoneId: 'Asia/Tokyo', locale: 'de-DE', reducedMotion: 'reduce', serviceWorkers: 'block', ...(phone ? { hasTouch: true, ...(engine === 'firefox' ? {} : { isMobile: true }) } : {}), ...more });
-      const page = await context.newPage(), bad = [], asked = [];
+      const page = await context.newPage(), bad = page.bad = [], asked = [];
       page.on('console', (m) => { if (['error', 'warning'].includes(m.type()) && !m.text().includes('blocked by Playwright')) bad.push(m.text()); }); page.on('pageerror', (e) => bad.push(e.message)); page.on('request', (r) => asked.push(r.url()));
       await page.clock.install({ time: new Date(time) }); await before?.(page); await page.goto(site.address); await page.locator('.grid, .alone').waitFor();
       return { page, context, bad, asked };
@@ -27,7 +27,8 @@ for (const engine of engines) {
     const gone = (page) => page.locator('dialog').waitFor({ state: 'detached' });
     const agenda = (page) => page.locator(phone ? '.under' : '.side');
     const wide = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-    const shot = async (page, name) => { if (shots) await page.screenshot({ path: `${shots}/${engine}-${kind}-${name}.png` }); };
+    // To take a picture, Playwright adds a style of its own in WebKit, which the page refuses. That is no fault of the page.
+    const shot = async (page, name) => { if (!shots) return; const known = page.bad.length; await page.screenshot({ path: `${shots}/${engine}-${kind}-${name}.png` }); page.bad.length = known; };
 
     await test('the month shows today, the plans and the free time, and nothing comes from elsewhere', async () => {
       const { page, context, bad, asked } = await open();
