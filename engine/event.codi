@@ -4,6 +4,7 @@
 // The file itself stays the truth. An event is read from its part of the file, and a change is made in that part, so
 // everything that Calendar does not know is still there afterwards. An event that can not be read is named with the
 // reason. It never disappears in silence, and it does not take the others with it.
+use calendar
 use ical
 use recurrence
 use zone
@@ -337,6 +338,21 @@ pub fn Book.between(b: Book, viewer: zone.Zone, from: Int, to: Int, most: Int) -
     let sorted = out.sorted_by(fn(x, y) = x.start < y.start or (x.start == y.start and (x.finish < y.finish or (x.finish == y.finish and x.event < y.event))))
     return View { occurrences: sorted, problems: problems }
 }
+// A privacy-preserving projection for a caller who has already been authorized.
+// A partial book or partial expansion cannot be advertised as free time.
+// Only half-open UTC intervals leave this function: no titles, UID or diagnostics.
+pub fn Book.free_times(b: Book, viewer: zone.Zone, from: Int, to: Int, most: Int) -> List[calendar.Interval]! {
+    if b.problems.len > 0 { fail "availability is incomplete" }
+    let view = b.between(viewer, from, to, most) catch _ { fail "availability is incomplete" }
+    if view.problems.len > 0 { fail "availability is incomplete" }
+    var busy: List[calendar.Interval] = []
+    for o in view.occurrences {
+        let e = b.events[o.event]
+        if e.busy and not e.cancelled and o.start < o.finish { busy.push(try calendar.interval(o.start, o.finish)) }
+    }
+    return calendar.availability(try calendar.interval(from, to), busy) catch _ { fail "availability is incomplete" }
+}
+
 // One event that repeats every second must not hide the others. So each has a limit of its own, and all share one too.
 fn one_of(b: Book, index: Int, here: zone.Table, from: Int, to: Int, var budget: Int, var problems: List[Problem]) -> List[Occurrence]! {
     if budget < 0 { fail "this question takes too much work" }
@@ -701,3 +717,22 @@ test "a question can never run without an end" {
     expect c.events.len == 300 and why == "this question takes too much work"
 }
 fn try_between(b: Book) -> Text! = "{(try b.between(try chicago(), try at("20260310T000000Z"), try at("20260410T000000Z"), 100)).occurrences.len}"
+
+test "free time contains only intervals and refuses partial expansion" {
+    let b = try book_of(vevent("UID:one\nSUMMARY:Private appointment\nDTSTART:20260302T100000Z\nDTEND:20260302T110000Z") + vevent("UID:two\nDTSTART:20260302T103000Z\nDTEND:20260302T113000Z") + vevent("UID:transparent\nDTSTART:20260302T090000Z\nDTEND:20260302T120000Z\nTRANSP:TRANSPARENT") + vevent("UID:cancelled\nDTSTART:20260302T090000Z\nDTEND:20260302T120000Z\nSTATUS:CANCELLED") + vevent("UID:zero\nDTSTART:20260302T093000Z"))
+    let from = try at("20260302T090000Z")
+    let to = try at("20260302T120000Z")
+    let viewer = try chicago()
+    let free = try b.free_times(viewer, from, to, 100)
+    expect free.len == 2
+    expect free[0].start == from and free[0].end == (try at("20260302T100000Z"))
+    expect free[1].start == (try at("20260302T113000Z")) and free[1].end == to
+    let limited = b.free_times(viewer, from, to, 1) catch _ { [calendar.Interval { start: -1, end: 0 }] }
+    expect limited.len == 1 and limited[0].start == -1
+    let invalid = try book_of(vevent("UID:private-bad\nDTSTART:wrong"))
+    let rejected = invalid.free_times(viewer, from, to, 100) catch why {
+        expect why == "availability is incomplete"
+        [calendar.Interval { start: -1, end: 0 }]
+    }
+    expect rejected.len == 1 and rejected[0].start == -1
+}
